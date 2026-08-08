@@ -238,6 +238,15 @@ class VolBacktest:
                                 f"Expiry {pos.expiry} not found on {date.date()}. "
                                 f"Closing at entry price."
                             )
+                            # This row's Greeks are synthetic zeros and its price
+                            # is forced flat (total_pnl_change == 0), but the
+                            # *previous* bar's real (nonzero) Greeks are still
+                            # sitting on `pos` and would otherwise be multiplied
+                            # against the real spot move for this bar, producing
+                            # a delta/gamma "PnL" with no matching price change.
+                            # `_skip_attribution` tells mark_to_market() to update
+                            # price/state but not accumulate Greek attribution
+                            # for this bar.
                             half = pos.current_price / 2
                             contract_data = pd.Series({
                                 "c_bid": half,  "c_ask": half,
@@ -248,7 +257,8 @@ class VolBacktest:
                                 "c_vega":  0.0,  "p_vega":  0.0,
                                 "c_theta": 0.0,  "p_theta": 0.0,
                                 "underlying_last": spot,
-                                "quote_date": date
+                                "quote_date": date,
+                                "_skip_attribution": True,
                             })
                     if contract_data is not None:
                         contract_data['underlying_last'] = spot
@@ -310,7 +320,6 @@ class VolBacktest:
                     logger.warning(
                     f"MTM gap on {date.date()} for strike {pos.strike}/{pos.expiry}: "
                     f"carrying forward last known contract data.")
-                    logger.info("🔧 PATCHED engine.py carry-forward triggered")
                     carried=self.last_valid_contract.copy()
                     carried["underlying_last"] = spot
                     carried["quote_date"] = date

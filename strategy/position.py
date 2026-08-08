@@ -1,5 +1,4 @@
 from dataclasses import dataclass,field
-from email.policy import default
 import pandas as pd
 from typing import Dict
 import numpy as np
@@ -51,7 +50,7 @@ class StraddlePosition:
         self.current_spot=self.entry_spot
         self.current_iv=np.nan
         self.unrealized_pnl=0.0
-        self.last_mtm_date=pd.Timestamp(self.entry_date) 
+        self.last_mtm_date=None
     
     @staticmethod
     def _safe_num(row, key: str, default: float = 0.0) -> float:
@@ -86,15 +85,27 @@ class StraddlePosition:
         new_date = row.get('quote_date', None)
         if new_date is not None:
             new_date = pd.Timestamp(new_date)
+        if self.last_mtm_date is None:
+            # First mark_to_market() call since entry — no time has passed yet,
+            # so don't attribute a full day of theta decay on the entry bar.
+            days_elapsed = 0
+        elif new_date is not None:
             days_elapsed = max((new_date - self.last_mtm_date).days, 1)
         else:
-            days_elapsed = 1 
-        # We calculate attribution to check if our greeks explain price movement 
+            days_elapsed = 1
+        # Skip attribution on synthetic fallback bars (see engine.py FIX 4):
+        # the row's Greeks are zeroed and price is forced flat, but `self.delta`
+        # /`self.gamma`/`self.theta` still hold the real prior-bar values, so
+        # multiplying them against a real `ds` here would fabricate PnL with no
+        # matching price change.
+        skip_attribution = bool(row.get('_skip_attribution', False))
+
+        # We calculate attribution to check if our greeks explain price movement
         delta_chg=self.side * self.delta * ds * self.quantity * LOT_SIZE
         gamma_chg=self.side * 0.5 * self.gamma * (ds**2) * self.quantity * LOT_SIZE
         # theta_chg=self.side * self.theta * self.quantity * LOT_SIZE
         theta_chg=self.side * self.theta * days_elapsed * self.quantity * LOT_SIZE
-       
+
 
         c_iv = float(row.get('c_iv', np.nan))
         p_iv = float(row.get('p_iv', np.nan))
@@ -106,14 +117,20 @@ class StraddlePosition:
             new_iv = p_iv
         else:
             new_iv = self.current_iv   # no IV data → no vega attribution this bar
- 
-        div = new_iv - self.current_iv  # change in implied vol (annualised decimal)
+
+        # change in implied vol (annualised decimal). If either endpoint is NaN
+        # (e.g. entry_iv was seeded NaN because no IV was available at entry)
+        # there's no valid baseline to diff against — treat as no vega move.
+        div = new_iv - self.current_iv if np.isfinite(self.current_iv) and np.isfinite(new_iv) else 0.0
         vega_chg = self.side * (self.vega * 100) * div * self.quantity * LOT_SIZE
 
-        self.attribution['delta_pnl'] += delta_chg
-        self.attribution['gamma_pnl'] += gamma_chg
-        self.attribution['theta_pnl'] += theta_chg
-        self.attribution['vega_pnl']  += vega_chg 
+        if skip_attribution:
+            delta_chg = gamma_chg = theta_chg = vega_chg = 0.0
+        else:
+            self.attribution['delta_pnl'] += delta_chg
+            self.attribution['gamma_pnl'] += gamma_chg
+            self.attribution['theta_pnl'] += theta_chg
+            self.attribution['vega_pnl']  += vega_chg
 
 
         #update state
@@ -189,6 +206,9 @@ class PositionManager:
         elif np.isfinite(c_iv):
             entry_iv=c_iv
         else:
-            entry_iv=0.0
+            # Neither leg has IV at entry — seed as NaN, not 0.0. mark_to_market's
+            # `div = new_iv - self.current_iv` would otherwise treat the first bar
+            # with real IV as a full-magnitude vega spike (0.0 -> e.g. 0.20).
+            entry_iv=np.nan
         pos.current_iv=entry_iv
         return pos

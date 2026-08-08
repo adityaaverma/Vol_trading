@@ -71,43 +71,63 @@ def compute_performance(results:pd.DataFrame, risk_free_rate:float=0.05, trading
     return metrics
 
 
+def extract_trades(results: pd.DataFrame) -> pd.DataFrame:
+    """
+    Reconstruct per-trade records (entry_date, exit_date, pnl, holding_days)
+    from a results_df's has_position/nav/date columns.
+
+    Shared by _trade_statistics here and by backtest/bootstrap.py and
+    backtest/regime.py, which both need the raw per-trade PnL sequence rather
+    than just the summary stats below.
+    """
+    if "has_position" not in results.columns or results.empty:
+        return pd.DataFrame(columns=["entry_date", "exit_date", "pnl", "holding_days"])
+
+    trades = []
+    entry_nav, entry_date = None, None
+    inTrade = False
+
+    pos = results["has_position"].astype(int).to_numpy()
+    pos_prev = np.concatenate([[0], pos[:-1]])
+
+    entry_flags = (pos == 1) & (pos_prev == 0)
+    exit_flags = (pos_prev == 1) & (pos == 0)
+
+    for i in range(len(results)):
+        row = results.iloc[i]
+        if entry_flags[i] == 1:
+            inTrade = True
+            entry_nav = results.iloc[i]["nav"]
+            entry_date = results.iloc[i]["date"]
+
+        if exit_flags[i] == 1:
+            inTrade = False
+            trades.append({
+                "entry_date": entry_date,
+                "exit_date": row["date"],
+                "pnl": row["nav"] - entry_nav,
+                "holding_days": (row["date"] - entry_date).days,
+            })
+
+    if inTrade:
+        # Forcing exit
+        trades.append({
+            "entry_date": entry_date,
+            "exit_date": results.iloc[-1]["date"],
+            "pnl": results.iloc[-1]["nav"] - entry_nav,
+            "holding_days": (results.iloc[-1]["date"] - entry_date).days,
+        })
+
+    return pd.DataFrame(trades, columns=["entry_date", "exit_date", "pnl", "holding_days"])
+
+
 def _trade_statistics(results:pd.DataFrame)->dict:
     if "has_position" not in results.columns:
         return {}
-    
-    trades=[]
-    entry_nav,entry_date=None,None
-    inTrade=False
 
-    pos=results["has_position"].astype(int).to_numpy()
+    trades_df = extract_trades(results)
 
-    pos_prev=np.concatenate([[0],pos[:-1]])
-
-    entry_flags=(pos==1) & (pos_prev==0)
-    exit_flags=(pos_prev==1) & (pos==0)
-
-    for i in range(len(results)):
-        row=results.iloc[i]
-        if entry_flags[i]==1:
-            inTrade=True
-            entry_nav=results.iloc[i]['nav']
-            entry_date=results.iloc[i]['date']
-
-        if exit_flags[i]==1:
-            inTrade=False
-            trades.append({
-                "pnl":row['nav']-entry_nav,
-                "holding_days":(row['date']-entry_date).days
-            })
-
-    if inTrade==True:
-        #Forcing exit
-        trades.append({
-            "pnl":results.iloc[-1]['nav']-entry_nav,
-            "holding_days":(results.iloc[-1]['date']-entry_date).days
-        })    
-
-    if not trades:
+    if trades_df.empty:
         return {
             "num_trades":       0,
             "win_rate_pct":     np.nan,
@@ -116,8 +136,6 @@ def _trade_statistics(results:pd.DataFrame)->dict:
             "profit_factor":    np.nan,
             "avg_holding_days": np.nan,
         }
-
-    trades_df=pd.DataFrame(trades)
 
     wins=trades_df[trades_df['pnl']>0]['pnl']
     losses=trades_df[trades_df['pnl']<=0]['pnl']

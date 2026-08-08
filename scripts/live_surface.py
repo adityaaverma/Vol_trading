@@ -1,158 +1,149 @@
-import pandas as pd
-import time
-import threading
-import numpy as np
+"""
+Live, smoothed 3D implied-vol surface for SPY (or any optionable ticker),
+refreshed in place in a single window.
+
+This replaces the previous Interactive-Brokers-based sketch, which required
+a local TWS/Gateway connection and the `ibapi` package (not installed here,
+not available in most dev environments) and had several bugs of its own
+(typos referencing nonexistent attributes, an unpopulated DataFrame in the
+plotting loop). This version needs only an internet connection — it pulls
+the live chain from Yahoo Finance (data/loaders.py), the same fetch already
+used by scripts/build_iv_surface.py.
+
+Smoothing: vol/interpolation.py's build_iv_grid() fits a per-expiry
+UnivariateSpline across the smile, then linearly interpolates across
+expiries — a genuinely smoothed surface, not a raw scatter.
+
+Live updates: a single matplotlib figure/axes is created once; each refresh
+clears and redraws that same axes (matplotlib.animation.FuncAnimation) — no
+new windows pop up. Close the window or Ctrl+C to stop.
+
+Usage:
+    python -m scripts.live_surface
+    python -m scripts.live_surface --symbol SPY --refresh 45 --grid 60
+"""
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+import matplotlib.animation as animation
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
-from matplotlib.widgets import Button
-from ibapi.client import EClient
-from ibapi.wrapper import EWrapper
-from ibapi.contract import Contract
+import pandas as pd
+from mpl_toolkits.mplot3d import Axes3D  # noqa: F401 — registers the '3d' projection
 
-plt.style.use('dark_background')
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-class LiveSurfaceApp(EClient,EWrapper):
-    def __init__(self):
-        EClient.__init__(self,self)
-        self.iv_dict={}
-        self.id_map={}
-        self.expirations=[]
-        self.strikes=[]
-        self.spotprice=0
-        self.underlying_conId=0
-        self.resolved=threading.Event()
-        self.chain_resolved=threading.Event()
+from data.loaders import load_option_chain_yahoo
+from vol.iv_surface import compute_iv_for_chain
+from vol.interpolation import build_iv_grid
 
-    def connectAck(self):
-        print("TWS Acknowledged connection")
+logging.basicConfig(level=logging.WARNING)
+logger = logging.getLogger("LiveSurface")
 
-    def error(self,reqId,errorCode,errorString):
-        if errorCode not in [2104,2106,2158]:
-            print(reqId,errorCode,errorString)
-    
-    def contractDetails(self,reqId,contractDetails):
-        self.underlying_conId=self.contractDetails.contract.conId
-        self.resolved.set()
-
-    def tickPrice(self,reqId,tickType,price,attrib):
-        if tickType==999 and tickType in [4,9] and price>0:
-            self.spotprice=price
-
-    def securityDefinitionOptionParameter(self,reqId,exchange,underlyingConId,tradingClass,multiplier,expirations, strikes):
-        if exchange=="SMART":
-            self.expirations=sorted(list(expirations))
-            self.strikes=sorted(list(strikes))
-            self.chain_resolved.set()
-
-    def tickOptionComputation(self,reqId, tickType,tickattrib,impliedVol,delta,optPrice,pvDividend,gamma,vega,theta,underlyingPrice):
-        if tickType==13 and impliedVol is not None:
-            self.iv_dict[reqId]=impliedVol
+RISK_FREE_RATE = 0.04
+MIN_IV, MAX_IV = 0.01, 3.0  # sanity bounds — drop obviously-bad IV solves before smoothing
 
 
-def run_loop(app):
-    app.run()
+def fetch_surface(symbol: str, n_grid: int):
+    """Fetch the live chain and return a smoothed (grid_k, grid_t, grid_iv, spot), or None."""
+    df = load_option_chain_yahoo(symbol)
+    if df.empty:
+        logger.warning(f"No live contracts returned for {symbol}.")
+        return None
 
+    df_iv = compute_iv_for_chain(df, RISK_FREE_RATE)
+    df_iv = df_iv.dropna(subset=["iv", "moneyness"])
+    df_iv = df_iv[(df_iv["iv"] > MIN_IV) & (df_iv["iv"] < MAX_IV)]
+    if df_iv.empty:
+        logger.warning(f"No valid IV solves for {symbol} this refresh.")
+        return None
 
-def start_app(symbol="SPY"):
-    app=LiveSurfaceApp()
-    app.connect('127.0.0.1',7497,client_id=35)
-
-    api_thread=threading.thread(target=run_loop,args=(app,), daemon=True)
-    api_thread.start()
-    time.sleep(1)
-
-    underlying=Contract()
-    underlying.symbol=symbol
-    underlying.secType="STK"
-    underlying.exchange="SMART"
-    underlying.currency="USD"
-
-    app.reqContractDetails(1,underlying)
-    app.resolve.wait(timeout=5)
-
-    app.reqMktData(999,underlying, "", False,False,[])
-
-    while app.spotprice==0:
-        time.sleep(0.1)
-
-    spot=app.spot_price
-
-    app.reqSecDefOptParams(2,symbol,"","STK",app.underlying_conId)
-    app.chain_resolved.wait(timeout=5)
-
-    today=time.strftime("%Y%m%d")
-    target_exp=[e for e in app.expirations if e>=today][:6]
-    target_strikes=[s for s in app.strikes if spot*0.8<s<spot*1.2]
-
-    req_id=1000
-    for exp in target_exp:
-        for strike in target_strikes:
-            opt=Contract()
-            opt.symbol=symbol
-            opt.secType="OPT"
-            opt.exchange="SMART"
-            opt.currency="USD"
-            opt.lastTradeDateOrContractMonth=exp
-            opt.strike=strike
-            opt.right="C" if strike>=spot else "P"
-            app.id_map[req_id]=(exp,strike)
-
-            app.reqMktData(req_id,opt,"",False,False,[])
-
-            req_id+=1
-            time.sleep(0.1)
-
-    return app
-
-
-class PlotState:
-    def __init__(self):
-        self.is_locked=False
-
-    def toggle(self,event):
-        self.is_locked!=self.is_locked
-        btn_label.set_text("UNLCOK UPDATES" if self.is_locked else "LOCK UPDATES")
-        plt.draw()
-
-
-def live_desktop_app(app):
-    fig=plt.figure(figsize=(16,9))
-    fig.canvas.set_window_title("Live IV Surface")
-    fig.patch.set_facecolor("#0b0d0f")
-
-    ax_3d=plt.subplot2grid((1,3),(0,0),colspan=2,prjection='3d')
-    ax_skew=plt.subplot2grid((1,3),(0,2))
-
-    state=PlotState()
-    ax_button=plt.axes([0.42,0.03,0.12,0.04])
-    global btn_label
-    btn=Button(ax_button, 'LOCK UPDATES', color="#1f2329", hovercolor="#23333b")
-    btn_label=btn_label
-    btn_label.set_color("white")
-    btn_label.set_fontsize(9)
-    btn.on_clicked(state.toggled)
-
-    print("LIve APP LAUNCHED")
+    # build_iv_grid groups by 'expiry' and needs a 'time_to_expiry' column;
+    # the Yahoo fetch already gives us 'T' (years to expiry) as both.
+    df_iv = df_iv.copy()
+    df_iv["expiry"] = df_iv["T"]
+    df_iv["time_to_expiry"] = df_iv["T"]
 
     try:
-        while True:
-            if not state.is_locked:
-                current_data=[]
-                req_ids=list(app.iv_dict.keys())
-                for rid in req_ids:
-                    iv=app.iv_dict[rid]
-                    exp,strike=app.id_map[rid]
-                    current_data.append({"Expiry":exp,"Strike":strike,"IV":iv})
+        grid_k, grid_t, grid_iv = build_iv_grid(df_iv, n_strikes=n_grid, n_maturities=n_grid)
+    except ValueError as e:
+        logger.warning(f"Surface build failed this refresh: {e}")
+        return None
 
-                if len(current_data)>10:
-                    df=pd.DataFrame()
-                    pivot=df.pivot_table(index='Expiry',columns="Strike", values="IV").sort_index().sort_index(axis=1)
-                    pivot=pivot.interpolate(method='linear',axis=0).bfill().ffill()
-
-                    X,Y_idx=np.meshgrid(pivot.columns,np.arange(len(pivot.index)))
-                    Z=pivot.values
-
-    except:
-        x=1
+    spot = float(df["spot"].iloc[0])
+    return grid_k, grid_t, grid_iv, spot
 
 
+def run(symbol: str, refresh_seconds: float, n_grid: int) -> None:
+    plt.style.use("dark_background")
+    fig = plt.figure(figsize=(11, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    try:
+        fig.canvas.manager.set_window_title(f"{symbol} Live IV Surface")
+    except Exception:
+        pass  # not all backends support a window title
+
+    state = {"n_updates": 0, "colorbar": None}
+
+    def update(_frame):
+        result = fetch_surface(symbol, n_grid)
+        if result is None:
+            return []
+        grid_k, grid_t, grid_iv, spot = result
+        state["n_updates"] += 1
+
+        ax.clear()
+        surf = ax.plot_surface(
+            grid_k, grid_t, grid_iv,
+            cmap="viridis", edgecolor="none", antialiased=True, alpha=0.95,
+        )
+        ax.set_xlabel("Log-Moneyness  log(K/S)")
+        ax.set_ylabel("Time to Expiry (years)")
+        ax.set_zlabel("Implied Volatility")
+
+        # Redraw the colorbar in place each refresh (removing the stale one)
+        # rather than stacking a new one every frame.
+        if state["colorbar"] is not None:
+            state["colorbar"].remove()
+        state["colorbar"] = fig.colorbar(surf, ax=ax, shrink=0.6, aspect=12, pad=0.1, label="IV")
+
+        ts = pd.Timestamp.now().strftime("%H:%M:%S")
+        ax.set_title(
+            f"{symbol} Live IV Surface — spot ${spot:.2f} — "
+            f"updated {ts}  (refresh #{state['n_updates']})",
+            fontsize=11, fontweight="bold",
+        )
+        return [surf]
+
+    ani = animation.FuncAnimation(
+        fig, update, interval=refresh_seconds * 1000, cache_frame_data=False,
+    )
+    print(f"Live {symbol} IV surface — refreshing every {refresh_seconds:.0f}s. "
+          f"Close the window or Ctrl+C to stop.")
+    try:
+        plt.show()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Keep a reference so it isn't garbage-collected mid-animation.
+        run._ani = ani
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Live, smoothed 3D implied-vol surface.")
+    p.add_argument("--symbol", default="SPY", help="Underlying ticker (default: SPY)")
+    p.add_argument("--refresh", type=float, default=45.0,
+                    help="Seconds between refreshes (default: 45)")
+    p.add_argument("--grid", type=int, default=60,
+                    help="Surface grid resolution per axis (default: 60)")
+    args = p.parse_args()
+
+    run(args.symbol, args.refresh, args.grid)
+
+
+if __name__ == "__main__":
+    main()

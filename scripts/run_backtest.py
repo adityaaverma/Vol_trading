@@ -1,6 +1,8 @@
+import argparse
 import logging
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -14,24 +16,21 @@ if str(REPO_ROOT) not in sys.path:
 
 from data.data_pipeline import run_pipeline, load_full_chain, load_signal_data
 from strategy.signal import run_signal_pipeline
-from strategy.rules import RuleConfig, run_rules
-from strategy.sizing import SizerConfig, VolSizer
-from execution.delta_hedge import HedgeConfig, DeltaHedgeEngine
-from execution.transactions_costs import CostConfig
-from backtest.engine import BacktestConfig, VolBacktest
+from strategy.rules import run_rules
+from strategy.sizing import VolSizer
+from execution.delta_hedge import DeltaHedgeEngine
+from backtest.engine import VolBacktest
 from backtest.performace import compute_performance
+from backtest.bootstrap import bootstrap_trade_metrics, bootstrap_sharpe
+from backtest.regime import regime_breakdown
+from visualization.report import build_tearsheet_html
+from config import default_config, RAW_DATA_PATH, FULL_CHAIN_PATH, SIGNAL_DATA_PATH
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("VolRunner")
-
-
-# ── paths ──────────────────────────────────────────────────────────────────────
-RAW_DATA_PATH        = "data/SPY_ALL_YEARS_MASTER.parquet"   # master parquet file
-FULL_CHAIN_PATH      = "data/processed/full_chain.parquet"
-SIGNAL_DATA_PATH     = "data/processed/signal_data.parquet"
 
 
 def prepare_data() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -72,7 +71,7 @@ def prepare_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     return full_chain, signal_data
 
 
-def plot_results(results_df: pd.DataFrame) -> None:
+def plot_results(results_df: pd.DataFrame, show: bool = True) -> None:
     """
     3-panel performance dashboard:
       1. NAV curve
@@ -152,10 +151,51 @@ def plot_results(results_df: pd.DataFrame) -> None:
     out_path = "logs/backtest_results.png"
     plt.savefig(out_path, dpi=300, bbox_inches="tight")
     logger.info(f"Saved performance chart to {out_path}")
-    plt.show()
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
 
 
-def main() -> None:
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Run the volatility straddle backtest.")
+    p.add_argument("--entry-z", type=float, default=1.5, help="Signal entry z-score threshold (default: 1.5)")
+    p.add_argument("--exit-z", type=float, default=0.50, help="Signal exit z-score threshold (default: 0.50)")
+    p.add_argument("--hedge-mode", choices=["DAILY", "BAND", "NONE"], default="BAND",
+                    help="Delta-hedge mode (default: BAND)")
+    p.add_argument("--hedge-threshold", type=float, default=30.0,
+                    help="Share drift allowed before a BAND-mode hedge fires (default: 30.0)")
+    p.add_argument("--target-vega-usd", type=float, default=1000.0,
+                    help="Target dollar-vega exposure per position (default: 1000.0)")
+    p.add_argument("--min-liquidity", type=float, default=0.3,
+                    help="Minimum liquidity score required to enter a trade (default: 0.3)")
+    p.add_argument("--no-show", action="store_true",
+                    help="Save the matplotlib chart but skip the interactive plt.show() popup")
+    return p.parse_args(argv)
+
+
+def build_signal_config(args: argparse.Namespace) -> dict:
+    return {
+        "symbol": "SPY", "window": 30, "signal_mode": "short_rich_vol",
+        "entry_z": args.entry_z, "exit_z": args.exit_z,
+        "w_spread_z": 0.45, "w_spread_pctile": 0.15, "w_skew": 0.10,
+        "w_term_slope": 0.10, "w_regime": 0.10, "w_liquidity": 0.10,
+    }
+
+
+def apply_cli_overrides(cfg, args: argparse.Namespace):
+    return replace(
+        cfg,
+        rule=replace(cfg.rule, min_liquidity=args.min_liquidity),
+        sizer=replace(cfg.sizer, target_vega_usd=args.target_vega_usd),
+        hedge=replace(cfg.hedge, mode=args.hedge_mode, threshold=args.hedge_threshold),
+    )
+
+
+def main(args: argparse.Namespace | None = None) -> None:
+    if args is None:
+        args = parse_args([])  # library-call default: same as config.py's defaults
+
     logger.info("Initializing Volatility Backtest")
 
     # ── 1. Data pipeline ──────────────────────────────────────────────────────
@@ -167,51 +207,23 @@ def main() -> None:
     full_chain, signal_data = prepare_data()
 
     logger.info("Running Signal Pipeline (IV vs RV extraction)...")
-    signals_df = run_signal_pipeline(signal_data)
+    signals_df = run_signal_pipeline(signal_data, config=build_signal_config(args))
 
     logger.info("Applying Trade Rules (Liquidity, Lags, Cooldowns)...")
-    # rule_config = RuleConfig(
-    #     execution_lag    = 1,
-    #     min_liquidity    = 0.5,
-    #     allow_flip       = False,
-    #     max_holding_days = 21,   # force exit at 3 weeks to avoid DTE → 0 gaps
-    #     cooldown_days    = 2,
-    # )
-    rule_config = RuleConfig(
-    execution_lag    = 1,
-    min_liquidity    = 0.0,     # ← temporarily disable gate
-    allow_flip       = False,
-    max_holding_days = 21,
-    cooldown_days    = 2,
-    )
-    executable_signals = run_rules(df=signals_df, config=rule_config)
+    cfg = apply_cli_overrides(default_config(), args)
+    executable_signals = run_rules(df=signals_df, config=cfg.rule)
 
     # ── 2. Configure strategy ─────────────────────────────────────────────────
     logger.info("Configuring Risk, Sizing, and Hedging Parameters...")
 
-    sizer_cfg = SizerConfig(mode="vega", target_vega_usd=1000.0, max_notional_pct=0.15)
-    hedge_cfg = HedgeConfig(mode="BAND", threshold=5.0, rounding=True)
-    cost_cfg  = CostConfig(
-        option_commission_per_contract = 0.65,
-        equity_commission_per_share    = 0.005,
-        sec_fee_rate                   = 8.0 / 1_000_000,
-        fallback_spread                = 0.05,
-    )
-    backtest_cfg = BacktestConfig(
-        initial_capital  = 1_000_000.0,
-        costConfig       = cost_cfg,
-        stop_loss_pct    = 0.40,
-        profit_take_pct  = 0.50,   # corrected: take profit at 50%, not 100%
-    )
-
-    sizer  = VolSizer(config=sizer_cfg)
-    hedger = DeltaHedgeEngine(config=hedge_cfg)
+    sizer  = VolSizer(config=cfg.sizer)
+    hedger = DeltaHedgeEngine(config=cfg.hedge)
 
     engine = VolBacktest(
         signals_df = executable_signals,
         options_df = full_chain,      # ← full chain, NOT signal_data
         sizer      = sizer,
-        config     = backtest_cfg,
+        config     = cfg.backtest,
         hedger     = hedger,
     )
 
@@ -283,7 +295,7 @@ def main() -> None:
         if not np.isnan(res_pct) and abs(res_pct) > 50:
             print()
             print("  ⚠  Residual > 50% — check that c_iv / p_iv columns")
-            print("     are not NaN on mark-to-market rows (see engine_patch.py).")
+            print("     are not NaN on mark-to-market rows.")
         print()
 
     # ── 6. Data gap diagnostic ────────────────────────────────────────────────
@@ -303,9 +315,36 @@ def main() -> None:
                 print("  ⚠  Gaps remain — verify full_chain DTE range (5-120) covers hold period.")
             print()
 
-    # ── 7. Plot ───────────────────────────────────────────────────────────────
-    plot_results(results_df)
+    # ── 7. Bootstrap confidence intervals ─────────────────────────────────────
+    # Point estimates above are single numbers from a small trade sample —
+    # resample to see how much they'd plausibly move around.
+    trade_ci = bootstrap_trade_metrics(results_df)
+    sharpe_ci = bootstrap_sharpe(results_df)
+    if trade_ci or sharpe_ci:
+        print(f"Bootstrap Confidence Intervals ({int(trade_ci.get('confidence_level', sharpe_ci.get('confidence_level', 0.9)) * 100)}%, "
+              f"{trade_ci.get('n_boot', sharpe_ci.get('n_boot', 0)):,} resamples):")
+        if trade_ci:
+            lo, hi = trade_ci["ci_total_pnl"]
+            print(f"  Total PnL       : ${trade_ci['point_total_pnl']:>10,.0f}   CI [${lo:,.0f}, ${hi:,.0f}]")
+            print(f"    -> {trade_ci['pct_bootstrap_samples_profitable']:.1f}% of resamples were net profitable")
+        if sharpe_ci:
+            lo, hi = sharpe_ci["ci_sharpe"]
+            print(f"  Sharpe Ratio    : {sharpe_ci['point_sharpe']:>10.2f}   CI [{lo:.2f}, {hi:.2f}]")
+        print()
+
+    # ── 8. Regime-conditional breakdown ───────────────────────────────────────
+    regime_df = regime_breakdown(results_df, signals_df)
+    if not regime_df.empty:
+        print("Performance by Realized-Vol Regime at Entry (low tercile = high-vol regime):")
+        print(regime_df.to_string(index=False))
+        print()
+
+    # ── 9. Plot ───────────────────────────────────────────────────────────────
+    plot_results(results_df, show=not args.no_show)
+
+    # ── 10. Interactive tear sheet ─────────────────────────────────────────────
+    build_tearsheet_html(results_df, metrics)
 
 
 if __name__ == "__main__":
-    main()
+    main(parse_args())

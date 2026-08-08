@@ -66,6 +66,46 @@ REQUIRED_COLS = [
     "p_bid", "p_ask",
 ]
 
+# ── Greek sanity bounds ──────────────────────────────────────────────────────
+# Vendor data occasionally contains sentinel/corrupted Greek values (e.g. a
+# put vega of -2210 or a gamma of -1,526,895 — impossible for a SPY option).
+# These bounds are deliberately generous: wide enough to keep every legitimate
+# value, tight enough to kill the sentinel-corrupted rows before they blow up
+# the Taylor-expansion PnL attribution downstream.
+GREEK_CLIP_BOUNDS: dict[str, tuple[float, float]] = {
+    "c_delta": (-1.0, 1.0),
+    "p_delta": (-1.0, 1.0),
+    "c_gamma": (-50.0, 50.0),
+    "p_gamma": (-50.0, 50.0),
+    "c_vega":  (-50.0, 50.0),
+    "p_vega":  (-50.0, 50.0),
+    "c_theta": (-50.0, 50.0),
+    "p_theta": (-50.0, 50.0),
+}
+
+
+def _clip_greek_outliers(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Clip sentinel/corrupted Greek values to GREEK_CLIP_BOUNDS in place.
+
+    Run this once, right after raw ingestion, so every downstream dataset
+    (full_chain and signal_data) sees clean Greeks. Without this, a single
+    corrupted row (vega in the thousands, gamma in the millions) produces a
+    multi-thousand-dollar phantom swing in the per-bar PnL attribution.
+    """
+    for col, (lo, hi) in GREEK_CLIP_BOUNDS.items():
+        if col not in df.columns:
+            continue
+        bad = (df[col] < lo) | (df[col] > hi)
+        n_bad = int(bad.sum())
+        if n_bad:
+            logger.warning(
+                f"_clip_greek_outliers: clipping {n_bad:,} out-of-range "
+                f"'{col}' values to [{lo}, {hi}]."
+            )
+            df[col] = df[col].clip(lo, hi)
+    return df
+
 
 def inspect_schema(path: str) -> None:
     """
@@ -505,6 +545,7 @@ def load_full_chain(path: str = "data/processed/full_chain.parquet") -> pd.DataF
     df["quote_date"]  = pd.to_datetime(df["quote_date"])
     df["expire_date"] = pd.to_datetime(df["expire_date"])
     df["strike"]      = df["strike"].astype(np.float64)
+    df = _clip_greek_outliers(df)
     return df
 
 
@@ -512,6 +553,7 @@ def load_signal_data(path: str = "data/processed/signal_data.parquet") -> pd.Dat
     df = pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)
     df["quote_date"]  = pd.to_datetime(df["quote_date"])
     df["expire_date"] = pd.to_datetime(df["expire_date"])
+    df = _clip_greek_outliers(df)
     return df
 
 
@@ -541,6 +583,8 @@ def run_pipeline(
             f"Error: {e}"
         )
         raise
+
+    raw = _clip_greek_outliers(raw)
 
     try:
         full_chain = build_full_chain(raw)
