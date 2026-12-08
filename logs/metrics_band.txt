@@ -1,0 +1,48 @@
+
+==================================================
+       VOLATILITY STRATEGY TEAR SHEET
+==================================================
+Total Return:        -0.12%
+CAGR:                -0.01%
+Ann. Volatility:     0.49%
+Sharpe Ratio:        -0.02
+Sortino Ratio:       -0.02
+Calmar Ratio:        -0.01
+Max Drawdown:        -1.44%
+--------------------------------------------------
+Total Option PnL:   $      34,202  (Theta/Vega)
+Total Hedge PnL:    $     -27,803  (Gamma Scalp)
+Total Frictions:    $       7,614  (Costs)
+Hedge Efficiency:    0.81x
+--------------------------------------------------
+Num Trades:          20.0
+Win Rate:            60.0%
+Profit Factor:       0.94
+Avg Holding Days:    10.6
+==================================================
+
+Greek PnL Attribution (end of backtest):
+  Delta PnL : $      28,049
+  Gamma PnL : $     -14,322
+  Vega  PnL : $       2,880
+  Theta PnL : $      14,800
+  ────────────────────────────
+  Greek Total : $    31,407
+  Option PnL  : $    34,202
+  Residual    : $     2,795  (8.2%)
+
+Ledger check (NAV = capital + option + hedge - costs):
+  Largest per-bar gap : $0.0044  (OK)
+  Raw-signal days without a position: 29 of 144 (lag, gates, cooldown, stop/target exits)
+
+Bootstrap Confidence Intervals (90%, 5,000 resamples):
+  Total PnL       : $    -1,215   CI [$-19,205, $15,245]
+    -> 47.9% of resamples were net profitable
+  Sharpe Ratio    :      -0.02   CI [-0.33, 0.32]
+
+Trades by regime_score at entry (-tanh of the 30-day z-score of realised vol; lowest tercile = RV rising vs its recent past):
+  regime_bucket  n_trades  win_rate_pct  total_pnl  avg_pnl  avg_holding_days
+(-0.978, 0.348]         7          57.1      921.0    132.0               8.6
+ (0.348, 0.715]         6          50.0    -2214.0   -369.0               7.8
+ (0.715, 0.934]         7          71.4       78.0     11.0              14.9
+

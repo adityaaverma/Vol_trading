@@ -8,16 +8,18 @@ the trade and daily-return sequences (with replacement) to build an
 empirical distribution and reports a confidence interval around each point
 estimate, instead of a bare number.
 
-Caveat: daily-return resampling assumes returns are i.i.d., which ignores
-autocorrelation from multi-day holding periods. Treat the Sharpe CI as an
-approximation of "how much would this number move around," not a
-textbook-exact statistical guarantee.
+Daily returns are not i.i.d.: a position lasts several days, so returns
+cluster (long runs of zero while flat, bursts while a trade is open).
+bootstrap_sharpe therefore uses a circular block bootstrap (blocks of
+`block_len` consecutive days, default 10, about one holding period), which
+keeps that clustering inside each resample. Treat the CI as an approximation
+of "how much would this number move around", not an exact guarantee.
 """
 
 import numpy as np
 import pandas as pd
 
-from backtest.performace import extract_trades
+from backtest.performance import extract_trades, DEFAULT_RISK_FREE
 
 DEFAULT_N_BOOT = 5000
 DEFAULT_CI = 0.90
@@ -66,10 +68,11 @@ def bootstrap_sharpe(
     n_boot: int = DEFAULT_N_BOOT,
     ci: float = DEFAULT_CI,
     trading_days: int = 252,
-    risk_free_rate: float = 0.05,
+    risk_free_rate: float = DEFAULT_RISK_FREE,
     seed: int = DEFAULT_SEED,
+    block_len: int = 10,
 ) -> dict:
-    """Bootstrap CI on the Sharpe ratio, resampling daily excess returns with replacement."""
+    """Circular-block bootstrap CI on the Sharpe ratio of daily excess returns."""
     daily_returns = results["nav"].pct_change().dropna().to_numpy()
     if len(daily_returns) < 2:
         return {}
@@ -77,24 +80,29 @@ def bootstrap_sharpe(
     daily_rf = (1 + risk_free_rate) ** (1 / trading_days) - 1
     excess = daily_returns - daily_rf
     n = len(excess)
+    block_len = max(1, min(int(block_len), n))
     rng = np.random.default_rng(seed)
 
-    idx = rng.integers(0, n, size=(n_boot, n))
+    n_blocks = int(np.ceil(n / block_len))
+    starts = rng.integers(0, n, size=(n_boot, n_blocks))
+    idx = (starts[:, :, None] + np.arange(block_len)[None, None, :]) % n   # circular blocks
+    idx = idx.reshape(n_boot, -1)[:, :n]
     samples = excess[idx]  # (n_boot, n)
 
-    stds  = samples.std(axis=1)
+    stds  = samples.std(axis=1, ddof=1)
     means = samples.mean(axis=1)
-    boot_sharpe = np.where(stds > 0, means / stds * np.sqrt(trading_days), 0.0)
+    boot_sharpe = np.where(stds > 0, means / np.where(stds > 0, stds, 1.0) * np.sqrt(trading_days), np.nan)
 
-    point_std = excess.std()
-    point_sharpe = (excess.mean() / point_std * np.sqrt(trading_days)) if point_std > 0 else 0.0
+    point_std = excess.std(ddof=1)
+    point_sharpe = (excess.mean() / point_std * np.sqrt(trading_days)) if point_std > 0 else np.nan
 
     lo, hi = (1 - ci) / 2 * 100, (1 + ci) / 2 * 100
 
     return {
         "point_sharpe": float(point_sharpe),
-        "ci_sharpe": (float(np.percentile(boot_sharpe, lo)), float(np.percentile(boot_sharpe, hi))),
-        "pct_bootstrap_samples_positive_sharpe": float((boot_sharpe > 0).mean() * 100),
+        "ci_sharpe": (float(np.nanpercentile(boot_sharpe, lo)), float(np.nanpercentile(boot_sharpe, hi))),
+        "pct_bootstrap_samples_positive_sharpe": float(np.nanmean(boot_sharpe > 0) * 100),
         "confidence_level": ci,
         "n_boot": n_boot,
+        "block_len": block_len,
     }

@@ -40,18 +40,11 @@ def validate_pnl_accounting(results_df: pd.DataFrame, initial_capital: float) ->
     is_reconciled = nav_diff < tolerance
     
     # Check row-by-row for double counting
-    daily_diffs = []
-    for idx, row in results_df.iterrows():
-        calc_nav = (
-            initial_capital + 
-            row['cumulative_option_pnl'] + 
-            row['cumulative_hedge_pnl'] - 
-            row['cumulative_costs']
-        )
-        daily_diff = abs(row['nav'] - calc_nav)
-        daily_diffs.append(daily_diff)
-    
-    max_daily_diff = max(daily_diffs) if daily_diffs else 0
+    calc_nav = (initial_capital + results_df['cumulative_option_pnl']
+                + results_df['cumulative_hedge_pnl'] - results_df['cumulative_costs'])
+    daily_diffs = (results_df['nav'] - calc_nav).abs().to_numpy()
+
+    max_daily_diff = float(daily_diffs.max()) if len(daily_diffs) else 0.0
     
     # Greek attribution check - should be less than or equal to option PnL 
     # (due to higher order greeks not captured)
@@ -70,7 +63,7 @@ def validate_pnl_accounting(results_df: pd.DataFrame, initial_capital: float) ->
     }
     
     return {
-        "status": "PASS" if is_reconciled else "FAIL",
+        "status": "PASS" if (is_reconciled and max_daily_diff < tolerance) else "FAIL",
         "nav_reconciliation": {
             "reported_nav": final_nav,
             "calculated_nav": expected_nav,
@@ -134,7 +127,7 @@ def print_validation_report(validation_result: dict) -> None:
     print(f"  Hedge PnL:        ${pnl['final_hedge_pnl']:>15,.2f}")
     print(f"  Costs:            ${pnl['final_costs']:>15,.2f}")
     print(f"  Total PnL:        ${pnl['total_pnl']:>15,.2f}")
-    print(f"  Final NAV:        ${status['nav_reconciliation']['reported_nav']:>15,.2f}")
+    print(f"  Final NAV:        ${validation_result['nav_reconciliation']['reported_nav']:>15,.2f}")
     
     # Greek Attribution
     greek = validation_result["greek_attribution"]
@@ -162,7 +155,7 @@ if __name__ == "__main__":
     
     To use after running backtest:
     
-    from backtest.performace import validate_pnl_accounting, print_validation_report
+    from backtest.validate_accounting import validate_pnl_accounting, print_validation_report
     
     # After engine.run() returns results_df
     validation = validate_pnl_accounting(results_df, initial_capital=1_000_000)

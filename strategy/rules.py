@@ -14,6 +14,16 @@ class RuleConfig:
     min_holding_days: int = 5
     max_holding_days: int | None = 21
     cooldown_days: int = 0
+    allow_long: bool = True         # take long-vol (buy straddle) signals
+    allow_short: bool = True        # take short-vol (sell straddle) signals
+    # Only hold short vol while the ATM term structure is in contango
+    # (60-day IV > 30-day IV, i.e. signal column term_slope_raw > 0).
+    # Backwardation is the market pricing near-term stress, which is when
+    # short straddles take their largest losses.
+    short_requires_contango: bool = False
+    # Cost-aware gate: only trade when the expected edge is at least this many
+    # times the round-trip cost (see edge_covers_cost). None = off.
+    min_edge_to_cost: float | None = None
 
 class VolTradeRules:
     def __init__(self,config:RuleConfig):
@@ -39,6 +49,21 @@ class VolTradeRules:
             if low_liq_mask.any():
                 logger.info(f"Liquidity gate supressed trades on {low_liq_mask.sum()} bars.")
         
+        # Direction gates: drop the sides the strategy does not trade
+        if not self.config.allow_long:
+            raw_position[raw_position == 1] = 0
+        if not self.config.allow_short:
+            raw_position[raw_position == -1] = 0
+        if self.config.short_requires_contango:
+            if "term_slope_raw" not in out.columns:
+                raise ValueError("short_requires_contango needs the signal column 'term_slope_raw'")
+            backwardation = ~(pd.to_numeric(out["term_slope_raw"], errors="coerce") > 0)
+            raw_position[(raw_position == -1) & backwardation] = 0
+
+        if self.config.min_edge_to_cost is not None:
+            ok = edge_covers_cost(out, self.config.min_edge_to_cost).reindex(out.index).fillna(False).astype(bool)
+            raw_position[(raw_position != 0) & ~ok] = 0
+
         #vectorized flip gaurd
         if not self.config.allow_flip:
             prev_raw=raw_position.shift(1).fillna(0).astype(int)
@@ -106,16 +131,54 @@ class VolTradeRules:
                 entry_date=None
                 cooldown_end_idx=i+self.config.cooldown_days
             
-            # flip allowed
+            # Opposite side requested. The engine acts only on entry_flag /
+            # exit_flag, so a direct +1 -> -1 flip (both flags 0) used to leave
+            # the engine holding the OLD side while the rules held the new one.
+            # Treat it as an exit; the new side can enter after the cooldown.
             elif current_pos!=0 and desired!=current_pos:
-                current_pos=desired
-                entry_date=dates[i]
+                desired=0
+                current_pos=0
+                entry_date=None
+                cooldown_end_idx=i+self.config.cooldown_days
 
             pos_arr[i]=desired
         
         return pd.Series(pos_arr,index=executed.index,dtype=int)
 
             
+
+def edge_covers_cost(signals: pd.DataFrame, ratio: float) -> pd.Series:
+    """
+    Cost-aware gate: True on days where a straddle's expected edge is at least
+    `ratio` times its round-trip trading cost.
+
+    Per-day columns available (the ATM straddle in the expiry nearest 30 DTE):
+      iv, rv                     annualised vols as decimals (0.15 = 15%)
+      spread                     iv - rv
+      c_vega, p_vega             $ per 1 vol point, per share (x100 for one contract)
+      c_bid, c_ask, p_bid, p_ask quotes for that straddle
+      dte                        days to expiry
+
+    Returns a boolean Series aligned with signals.index.
+    """
+    # TODO(human): estimate edge vs round-trip cost per straddle and compare with `ratio`.
+    raise NotImplementedError("edge_covers_cost: implement the cost-aware gate")
+
+
+def drop_inherited_state(signals: pd.DataFrame) -> pd.DataFrame:
+    """
+    For a date-sliced signal frame: the signal state machine ran on the full
+    history, so a slice can start in the middle of a position that was entered
+    before the slice. Zero that leading run so the slice's first trade starts
+    from a fresh entry signal instead of entering stale on the first bar.
+    """
+    out = signals.sort_values("quote_date").reset_index(drop=True).copy()
+    sig = out["signal"].fillna(0).astype(int).to_numpy()
+    first_flat = np.flatnonzero(sig == 0)
+    cut = first_flat[0] if len(first_flat) else len(sig)
+    out.loc[: cut - 1, "signal"] = 0
+    return out
+
 
 def run_rules(df: pd.DataFrame, config: RuleConfig | None = None) -> pd.DataFrame:
     rules = VolTradeRules(config or RuleConfig())

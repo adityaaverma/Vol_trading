@@ -35,12 +35,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from data.data_pipeline import load_full_chain, load_signal_data
 from strategy.signal import run_signal_pipeline
-from strategy.rules import run_rules
+from strategy.rules import run_rules, drop_inherited_state
 from strategy.sizing import VolSizer
 from execution.delta_hedge import DeltaHedgeEngine
 from backtest.engine import VolBacktest
-from backtest.performace import compute_performance
-from config import FULL_CHAIN_PATH, SIGNAL_DATA_PATH, default_config
+from backtest.performance import compute_performance
+from config import FULL_CHAIN_PATH, SIGNAL_DATA_PATH, SIGNAL_CONFIG, default_config
 
 # Quiet — this runs a couple hundred backtests, per-run INFO/WARNING logs
 # (data gaps, stop-loss triggers) would otherwise flood the console.
@@ -62,11 +62,7 @@ EXECUTION_GRID = {
     "min_liquidity":   [0.0, 0.3],
 }
 
-BASE_SIGNAL_CONFIG = {
-    "symbol": "SPY", "window": 30, "signal_mode": "short_rich_vol",
-    "w_spread_z": 0.45, "w_spread_pctile": 0.15, "w_skew": 0.10,
-    "w_term_slope": 0.10, "w_regime": 0.10, "w_liquidity": 0.10,
-}
+BASE_SIGNAL_CONFIG = SIGNAL_CONFIG  # one definition, in config.py
 
 
 def run_sweep() -> pd.DataFrame:
@@ -94,7 +90,7 @@ def run_sweep() -> pd.DataFrame:
 
     for entry_z, exit_z in signal_combos:
         signal_cfg = {**BASE_SIGNAL_CONFIG, "entry_z": entry_z, "exit_z": exit_z}
-        signals_df = run_signal_pipeline(signal_data, config=signal_cfg)
+        signals_df = run_signal_pipeline(full_chain, config=signal_cfg)
 
         for hedge_threshold, target_vega_usd, min_liquidity in exec_combos:
             rule_cfg  = replace(base_cfg.rule, min_liquidity=min_liquidity)
@@ -146,7 +142,7 @@ def main() -> None:
     grid_df = run_sweep()
 
     valid = grid_df[grid_df["num_trades"] >= MIN_TRADES].copy()
-    valid = valid.sort_values("sharpe", ascending=False)
+    valid = valid[valid["sharpe"].notna()].sort_values("sharpe", ascending=False)
 
     print("\n" + "=" * 70)
     print(f"  TOP CONFIGS BY SHARPE  (>= {MIN_TRADES} trades, {len(valid)}/{len(grid_df)} qualify)")

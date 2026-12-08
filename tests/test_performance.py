@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from backtest.performace import extract_trades, _trade_statistics
+from backtest.performance import extract_trades, _trade_statistics
 
 
 def _synthetic_results(dates, has_position, nav):

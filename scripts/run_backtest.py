@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import logging
 import os
 import sys
@@ -16,21 +17,37 @@ if str(REPO_ROOT) not in sys.path:
 
 from data.data_pipeline import run_pipeline, load_full_chain, load_signal_data
 from strategy.signal import run_signal_pipeline
-from strategy.rules import run_rules
+from strategy.rules import run_rules, drop_inherited_state
 from strategy.sizing import VolSizer
 from execution.delta_hedge import DeltaHedgeEngine
 from backtest.engine import VolBacktest
-from backtest.performace import compute_performance
+from backtest.performance import compute_performance
 from backtest.bootstrap import bootstrap_trade_metrics, bootstrap_sharpe
 from backtest.regime import regime_breakdown
 from visualization.report import build_tearsheet_html
-from config import default_config, RAW_DATA_PATH, FULL_CHAIN_PATH, SIGNAL_DATA_PATH
+from backtest.validate_accounting import validate_pnl_accounting
+from config import default_config, SIGNAL_CONFIG, RAW_DATA_PATH, FULL_CHAIN_PATH, SIGNAL_DATA_PATH
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("VolRunner")
+
+
+class _Tee:
+    """Writes to multiple streams at once — used to mirror the printed tear
+    sheet to a per-run log file (via --tag) without touching every print()."""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            s.write(data)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
 
 
 def prepare_data() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -71,7 +88,7 @@ def prepare_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     return full_chain, signal_data
 
 
-def plot_results(results_df: pd.DataFrame, show: bool = True) -> None:
+def plot_results(results_df: pd.DataFrame, show: bool = True, out_path: str = "logs/backtest_results.png") -> None:
     """
     3-panel performance dashboard:
       1. NAV curve
@@ -147,8 +164,7 @@ def plot_results(results_df: pd.DataFrame, show: bool = True) -> None:
     ax3.grid(alpha=0.15)
 
     plt.tight_layout()
-    os.makedirs("logs", exist_ok=True)
-    out_path = "logs/backtest_results.png"
+    os.makedirs(os.path.dirname(out_path) or "logs", exist_ok=True)
     plt.savefig(out_path, dpi=300, bbox_inches="tight")
     logger.info(f"Saved performance chart to {out_path}")
     if show:
@@ -159,8 +175,16 @@ def plot_results(results_df: pd.DataFrame, show: bool = True) -> None:
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run the volatility straddle backtest.")
-    p.add_argument("--entry-z", type=float, default=1.5, help="Signal entry z-score threshold (default: 1.5)")
-    p.add_argument("--exit-z", type=float, default=0.50, help="Signal exit z-score threshold (default: 0.50)")
+    p.add_argument("--entry-z", type=float, default=SIGNAL_CONFIG["entry_z"],
+                    help=f"Composite-score entry threshold (default: {SIGNAL_CONFIG['entry_z']})")
+    p.add_argument("--exit-z", type=float, default=SIGNAL_CONFIG["exit_z"],
+                    help=f"Composite-score exit threshold (default: {SIGNAL_CONFIG['exit_z']})")
+    p.add_argument("--start", type=str, default=None, help="First trading date to simulate, e.g. 2018-01-01")
+    p.add_argument("--end", type=str, default=None, help="Last trading date to simulate, e.g. 2023-12-29")
+    p.add_argument("--short-only", action="store_true",
+                    help="Trade short-vol (sell straddle) signals only")
+    p.add_argument("--contango-gate", action="store_true",
+                    help="Block short vol while the term structure is inverted (60d IV < 30d IV)")
     p.add_argument("--hedge-mode", choices=["DAILY", "BAND", "NONE"], default="BAND",
                     help="Delta-hedge mode (default: BAND)")
     p.add_argument("--hedge-threshold", type=float, default=30.0,
@@ -171,22 +195,23 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="Minimum liquidity score required to enter a trade (default: 0.3)")
     p.add_argument("--no-show", action="store_true",
                     help="Save the matplotlib chart but skip the interactive plt.show() popup")
+    p.add_argument("--tag", type=str, default="",
+                    help="Label this run — outputs go to logs/backtest_results_<tag>.png, "
+                         "logs/tearsheet_<tag>.html and logs/metrics_<tag>.txt instead of "
+                         "overwriting the untagged defaults, so multiple runs can be compared later")
     return p.parse_args(argv)
 
 
 def build_signal_config(args: argparse.Namespace) -> dict:
-    return {
-        "symbol": "SPY", "window": 30, "signal_mode": "short_rich_vol",
-        "entry_z": args.entry_z, "exit_z": args.exit_z,
-        "w_spread_z": 0.45, "w_spread_pctile": 0.15, "w_skew": 0.10,
-        "w_term_slope": 0.10, "w_regime": 0.10, "w_liquidity": 0.10,
-    }
+    return {**SIGNAL_CONFIG, "entry_z": args.entry_z, "exit_z": args.exit_z}
 
 
 def apply_cli_overrides(cfg, args: argparse.Namespace):
     return replace(
         cfg,
-        rule=replace(cfg.rule, min_liquidity=args.min_liquidity),
+        rule=replace(cfg.rule, min_liquidity=args.min_liquidity,
+                     allow_long=cfg.rule.allow_long and not args.short_only,
+                     short_requires_contango=cfg.rule.short_requires_contango or args.contango_gate),
         sizer=replace(cfg.sizer, target_vega_usd=args.target_vega_usd),
         hedge=replace(cfg.hedge, mode=args.hedge_mode, threshold=args.hedge_threshold),
     )
@@ -207,7 +232,17 @@ def main(args: argparse.Namespace | None = None) -> None:
     full_chain, signal_data = prepare_data()
 
     logger.info("Running Signal Pipeline (IV vs RV extraction)...")
-    signals_df = run_signal_pipeline(signal_data, config=build_signal_config(args))
+    # Features come from the full chain: every trading day gets a row (the
+    # DTE 25-55 slice skips ~25 sessions) and the term slope gets a real
+    # 60-day point. Rolling features are computed on all history, then the
+    # signal is sliced to --start/--end.
+    signals_df = run_signal_pipeline(full_chain, config=build_signal_config(args))
+    if args.start or args.end:
+        lo = pd.Timestamp(args.start) if args.start else signals_df["quote_date"].min()
+        hi = pd.Timestamp(args.end) if args.end else signals_df["quote_date"].max()
+        signals_df = signals_df[signals_df["quote_date"].between(lo, hi)]
+        signals_df = drop_inherited_state(signals_df)
+        logger.info(f"Simulating {lo.date()} .. {hi.date()} ({len(signals_df)} sessions)")
 
     logger.info("Applying Trade Rules (Liquidity, Lags, Cooldowns)...")
     cfg = apply_cli_overrides(default_config(), args)
@@ -239,111 +274,124 @@ def main(args: argparse.Namespace | None = None) -> None:
     # ── 4. Tear sheet ─────────────────────────────────────────────────────────
     metrics = compute_performance(results=results_df)
 
-    print("\n" + "=" * 50)
-    print("       VOLATILITY STRATEGY TEAR SHEET")
-    print("=" * 50)
-    print(f"Total Return:        {metrics.get('total_return_pct', 0):.2f}%")
-    print(f"CAGR:                {metrics.get('cagr_pct', 0):.2f}%")
-    print(f"Ann. Volatility:     {metrics.get('ann_vol_pct', 0):.2f}%")
-    print(f"Sharpe Ratio:        {metrics.get('sharpe', 0):.2f}")
-    print(f"Sortino Ratio:       {metrics.get('sortino', 0):.2f}")
-    calmar = metrics.get("calmar", np.nan)
-    print(f"Calmar Ratio:        {calmar:.2f}" if not np.isnan(calmar) else "Calmar Ratio:        N/A")
-    print(f"Max Drawdown:        {metrics.get('max_drawdown_pct', 0):.2f}%")
-    print("-" * 50)
-    print(f"Total Option PnL:   ${metrics.get('total_option_pnl', 0):>12,.0f}  (Theta/Vega)")
-    print(f"Total Hedge PnL:    ${metrics.get('total_hedge_pnl', 0):>12,.0f}  (Gamma Scalp)")
-    print(f"Total Frictions:    ${metrics.get('total_costs', 0):>12,.0f}  (Costs)")
-    eff = metrics.get("hedge_efficiency_x", np.nan)
-    print(f"Hedge Efficiency:    {f'{eff:.2f}x' if not np.isnan(eff) else 'N/A'}")
-    print("-" * 50)
-    print(f"Num Trades:          {metrics.get('num_trades', 0)}")
-    print(f"Win Rate:            {metrics.get('win_rate_pct', 0):.1f}%")
-    pf = metrics.get("profit_factor", np.nan)
-    print(f"Profit Factor:       {f'{pf:.2f}' if not np.isnan(pf) else 'N/A'}")
-    print(f"Avg Holding Days:    {metrics.get('avg_holding_days', 0):.1f}")
-    print("=" * 50 + "\n")
+    # --tag labels this run's outputs so multiple runs (e.g. comparing
+    # --hedge-mode NONE/BAND/DAILY) don't overwrite each other's PNG/HTML/metrics.
+    suffix = f"_{args.tag}" if args.tag else ""
+    os.makedirs("logs", exist_ok=True)
+    metrics_path = f"logs/metrics{suffix}.txt" if args.tag else None
+    metrics_file = open(metrics_path, "w") if metrics_path else None
+    tee = _Tee(sys.stdout, metrics_file) if metrics_file else sys.stdout
 
-    # ── 5. Greek attribution summary ──────────────────────────────────────────
-    greek_cols = [
-        "cumulative_delta_pnl",
-        "cumulative_gamma_pnl",
-        "cumulative_vega_pnl",
-        "cumulative_theta_pnl",
-    ]
-    if all(c in results_df.columns for c in greek_cols):
-        last = results_df.iloc[-1]
-        g_delta  = last["cumulative_delta_pnl"]
-        g_gamma  = last["cumulative_gamma_pnl"]
-        g_vega   = last["cumulative_vega_pnl"]
-        g_theta  = last["cumulative_theta_pnl"]
-        g_total  = g_delta + g_gamma + g_vega + g_theta
-        residual = metrics.get("total_option_pnl", 0) - g_total
-        res_pct  = (residual / metrics["total_option_pnl"] * 100
-                    if metrics.get("total_option_pnl", 0) != 0 else np.nan)
+    with contextlib.redirect_stdout(tee):
+        print("\n" + "=" * 50)
+        print("       VOLATILITY STRATEGY TEAR SHEET")
+        print("=" * 50)
+        print(f"Total Return:        {metrics.get('total_return_pct', 0):.2f}%")
+        print(f"CAGR:                {metrics.get('cagr_pct', 0):.2f}%")
+        print(f"Ann. Volatility:     {metrics.get('ann_vol_pct', 0):.2f}%")
+        print(f"Sharpe Ratio:        {metrics.get('sharpe', 0):.2f}")
+        print(f"Sortino Ratio:       {metrics.get('sortino', 0):.2f}")
+        calmar = metrics.get("calmar", np.nan)
+        print(f"Calmar Ratio:        {calmar:.2f}" if not np.isnan(calmar) else "Calmar Ratio:        N/A")
+        print(f"Max Drawdown:        {metrics.get('max_drawdown_pct', 0):.2f}%")
+        print("-" * 50)
+        print(f"Total Option PnL:   ${metrics.get('total_option_pnl', 0):>12,.0f}  (Theta/Vega)")
+        print(f"Total Hedge PnL:    ${metrics.get('total_hedge_pnl', 0):>12,.0f}  (Gamma Scalp)")
+        print(f"Total Frictions:    ${metrics.get('total_costs', 0):>12,.0f}  (Costs)")
+        eff = metrics.get("hedge_efficiency_x", np.nan)
+        print(f"Hedge Efficiency:    {f'{eff:.2f}x' if not np.isnan(eff) else 'N/A'}")
+        print("-" * 50)
+        print(f"Num Trades:          {metrics.get('num_trades', 0)}")
+        print(f"Win Rate:            {metrics.get('win_rate_pct', 0):.1f}%")
+        pf = metrics.get("profit_factor", np.nan)
+        print(f"Profit Factor:       {f'{pf:.2f}' if not np.isnan(pf) else 'N/A'}")
+        print(f"Avg Holding Days:    {metrics.get('avg_holding_days', 0):.1f}")
+        print("=" * 50 + "\n")
 
-        print("Greek PnL Attribution (end of backtest):")
-        print(f"  Delta PnL : ${g_delta:>12,.0f}")
-        print(f"  Gamma PnL : ${g_gamma:>12,.0f}")
-        print(f"  Vega  PnL : ${g_vega:>12,.0f}")
-        print(f"  Theta PnL : ${g_theta:>12,.0f}")
-        print(f"  {'─' * 28}")
-        print(f"  Greek Total : ${g_total:>10,.0f}")
-        print(f"  Option PnL  : ${metrics.get('total_option_pnl', 0):>10,.0f}")
-        print(f"  Residual    : ${residual:>10,.0f}  "
-              f"({'N/A' if np.isnan(res_pct) else f'{res_pct:.1f}%'})")
-        if not np.isnan(res_pct) and abs(res_pct) > 50:
-            print()
-            print("  ⚠  Residual > 50% — check that c_iv / p_iv columns")
-            print("     are not NaN on mark-to-market rows.")
-        print()
+        # ── 5. Greek attribution summary ──────────────────────────────────────
+        greek_cols = [
+            "cumulative_delta_pnl",
+            "cumulative_gamma_pnl",
+            "cumulative_vega_pnl",
+            "cumulative_theta_pnl",
+        ]
+        if all(c in results_df.columns for c in greek_cols):
+            last = results_df.iloc[-1]
+            g_delta  = last["cumulative_delta_pnl"]
+            g_gamma  = last["cumulative_gamma_pnl"]
+            g_vega   = last["cumulative_vega_pnl"]
+            g_theta  = last["cumulative_theta_pnl"]
+            g_total  = g_delta + g_gamma + g_vega + g_theta
+            residual = metrics.get("total_option_pnl", 0) - g_total
+            res_pct  = (residual / metrics["total_option_pnl"] * 100
+                        if metrics.get("total_option_pnl", 0) != 0 else np.nan)
 
-    # ── 6. Data gap diagnostic ────────────────────────────────────────────────
-    if "has_position" in results_df.columns and "signal" in results_df.columns:
-        sig_active = results_df["signal"].abs() > 0
-        no_pos     = ~results_df["has_position"].astype(bool)
-        missed     = int((sig_active & no_pos).sum())
-        total_sig  = int(sig_active.sum())
-        if total_sig > 0:
-            gap_rate = missed / total_sig * 100
-            print(f"Data Gap Diagnostic:")
-            print(f"  Signal-active bars   : {total_sig}")
-            print(f"  Bars without position: {missed}  ({gap_rate:.1f}%)")
-            if missed == 0:
-                print("  ✓  No data gaps — full_chain covers all held contracts.")
-            else:
-                print("  ⚠  Gaps remain — verify full_chain DTE range (5-120) covers hold period.")
+            print("Greek PnL Attribution (end of backtest):")
+            print(f"  Delta PnL : ${g_delta:>12,.0f}")
+            print(f"  Gamma PnL : ${g_gamma:>12,.0f}")
+            print(f"  Vega  PnL : ${g_vega:>12,.0f}")
+            print(f"  Theta PnL : ${g_theta:>12,.0f}")
+            print(f"  {'─' * 28}")
+            print(f"  Greek Total : ${g_total:>10,.0f}")
+            print(f"  Option PnL  : ${metrics.get('total_option_pnl', 0):>10,.0f}")
+            print(f"  Residual    : ${residual:>10,.0f}  "
+                  f"({'N/A' if np.isnan(res_pct) else f'{res_pct:.1f}%'})")
+            if not np.isnan(res_pct) and abs(res_pct) > 50:
+                print()
+                print("  ⚠  Residual > 50% — check that c_iv / p_iv columns")
+                print("     are not NaN on mark-to-market rows.")
             print()
 
-    # ── 7. Bootstrap confidence intervals ─────────────────────────────────────
-    # Point estimates above are single numbers from a small trade sample —
-    # resample to see how much they'd plausibly move around.
-    trade_ci = bootstrap_trade_metrics(results_df)
-    sharpe_ci = bootstrap_sharpe(results_df)
-    if trade_ci or sharpe_ci:
-        print(f"Bootstrap Confidence Intervals ({int(trade_ci.get('confidence_level', sharpe_ci.get('confidence_level', 0.9)) * 100)}%, "
-              f"{trade_ci.get('n_boot', sharpe_ci.get('n_boot', 0)):,} resamples):")
-        if trade_ci:
-            lo, hi = trade_ci["ci_total_pnl"]
-            print(f"  Total PnL       : ${trade_ci['point_total_pnl']:>10,.0f}   CI [${lo:,.0f}, ${hi:,.0f}]")
-            print(f"    -> {trade_ci['pct_bootstrap_samples_profitable']:.1f}% of resamples were net profitable")
-        if sharpe_ci:
-            lo, hi = sharpe_ci["ci_sharpe"]
-            print(f"  Sharpe Ratio    : {sharpe_ci['point_sharpe']:>10.2f}   CI [{lo:.2f}, {hi:.2f}]")
+        # ── 6. Ledger check ─────────────────────────────────────────────────────
+        # NAV must equal initial + option PnL + hedge PnL - costs on every bar.
+        check = validate_pnl_accounting(results_df, cfg.backtest.initial_capital)
+        print("Ledger check (NAV = capital + option + hedge - costs):")
+        print(f"  Largest per-bar gap : ${check['daily_reconciliation']['max_daily_diff']:,.4f}  "
+              f"({'OK' if check['status'] == 'PASS' else 'MISMATCH'})")
+        # Raw-signal days with no position are mostly the rules at work
+        # (one-day lag, cooldown, liquidity gate, short-only, contango gate,
+        # stop/target exits), not missing data.
+        if "has_position" in results_df.columns and "signal" in results_df.columns:
+            sig_active = results_df["signal"].abs() > 0
+            no_pos     = ~results_df["has_position"].astype(bool)
+            print(f"  Raw-signal days without a position: {int((sig_active & no_pos).sum())} of "
+                  f"{int(sig_active.sum())} (lag, gates, cooldown, stop/target exits)")
         print()
 
-    # ── 8. Regime-conditional breakdown ───────────────────────────────────────
-    regime_df = regime_breakdown(results_df, signals_df)
-    if not regime_df.empty:
-        print("Performance by Realized-Vol Regime at Entry (low tercile = high-vol regime):")
-        print(regime_df.to_string(index=False))
-        print()
+        # ── 7. Bootstrap confidence intervals ───────────────────────────────────
+        # Point estimates above are single numbers from a small trade sample —
+        # resample to see how much they'd plausibly move around.
+        trade_ci = bootstrap_trade_metrics(results_df)
+        sharpe_ci = bootstrap_sharpe(results_df)
+        if trade_ci or sharpe_ci:
+            print(f"Bootstrap Confidence Intervals ({int(trade_ci.get('confidence_level', sharpe_ci.get('confidence_level', 0.9)) * 100)}%, "
+                  f"{trade_ci.get('n_boot', sharpe_ci.get('n_boot', 0)):,} resamples):")
+            if trade_ci:
+                lo, hi = trade_ci["ci_total_pnl"]
+                print(f"  Total PnL       : ${trade_ci['point_total_pnl']:>10,.0f}   CI [${lo:,.0f}, ${hi:,.0f}]")
+                print(f"    -> {trade_ci['pct_bootstrap_samples_profitable']:.1f}% of resamples were net profitable")
+            if sharpe_ci:
+                lo, hi = sharpe_ci["ci_sharpe"]
+                print(f"  Sharpe Ratio    : {sharpe_ci['point_sharpe']:>10.2f}   CI [{lo:.2f}, {hi:.2f}]")
+            print()
+
+        # ── 8. Regime-conditional breakdown ─────────────────────────────────────
+        regime_df = regime_breakdown(results_df, signals_df)
+        if not regime_df.empty:
+            print("Trades by regime_score at entry (-tanh of the 30-day z-score of realised vol;"
+                  " lowest tercile = RV rising vs its recent past):")
+            print(regime_df.to_string(index=False))
+            print()
+
+    if metrics_file:
+        metrics_file.close()
+        logger.info(f"Saved tear sheet metrics to {metrics_path}")
 
     # ── 9. Plot ───────────────────────────────────────────────────────────────
-    plot_results(results_df, show=not args.no_show)
+    plot_results(results_df, show=not args.no_show, out_path=f"logs/backtest_results{suffix}.png")
 
     # ── 10. Interactive tear sheet ─────────────────────────────────────────────
-    build_tearsheet_html(results_df, metrics)
+    build_tearsheet_html(results_df, metrics, out_path=f"logs/tearsheet{suffix}.html")
 
 
 if __name__ == "__main__":

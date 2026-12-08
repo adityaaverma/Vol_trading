@@ -79,8 +79,9 @@ def build_tearsheet_html(
     if "drawdown" in results_df.columns:
         fig.add_trace(
             go.Scatter(
-                x=dates, y=results_df["nav"].iloc[0] * (1 + results_df["drawdown"]),
-                mode="lines", name="Drawdown floor", line=dict(color="#FF3366", width=0),
+                # shade between NAV and its running peak: the area is the drawdown
+                x=dates, y=results_df["nav"].cummax(),
+                mode="lines", name="Running peak", line=dict(color="#FF3366", width=0),
                 fill="tonexty", fillcolor="rgba(255,51,102,0.12)", showlegend=False,
             ),
             row=1, col=1,

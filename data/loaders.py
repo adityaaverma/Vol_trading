@@ -49,8 +49,11 @@ def load_option_chain_yahoo(symbol: str) -> pd.DataFrame:
             ]
 
             for _, row in calls.iterrows():
-                # P = row["lastPrice"]
-                P=(row['bid']+row['ask'])/2
+                mid = (row['bid']+row['ask'])/2
+                # Yahoo frequently returns bid=ask=0 for actively-traded strikes
+                # (stale/unpopulated quote, not an actual zero market) while
+                # lastPrice still holds a real recent trade — fall back to it.
+                P = mid if mid > 0 else row['lastPrice']
                 K = row["strike"]
                 iv_yf = row["impliedVolatility"]
 
@@ -79,8 +82,8 @@ def load_option_chain_yahoo(symbol: str) -> pd.DataFrame:
             ]
 
             for _, row in puts.iterrows():
-                # P = row["lastPrice"]
-                P=(row['bid']+row['ask'])/2
+                mid = (row['bid']+row['ask'])/2
+                P = mid if mid > 0 else row['lastPrice']
                 K = row["strike"]
                 iv_yf = row["impliedVolatility"]
 

@@ -36,12 +36,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from data.data_pipeline import load_full_chain, load_signal_data
 from strategy.signal import run_signal_pipeline
-from strategy.rules import run_rules
+from strategy.rules import run_rules, drop_inherited_state
 from strategy.sizing import VolSizer
 from execution.delta_hedge import DeltaHedgeEngine
 from backtest.engine import VolBacktest
-from backtest.performace import compute_performance
-from config import FULL_CHAIN_PATH, SIGNAL_DATA_PATH, default_config
+from backtest.performance import compute_performance
+from config import FULL_CHAIN_PATH, SIGNAL_DATA_PATH, SIGNAL_CONFIG, default_config
 
 logging.basicConfig(level=logging.ERROR)
 log = logging.getLogger("WalkForward")
@@ -55,11 +55,7 @@ ENTRY_Z_GRID = [1.0, 1.5, 1.75, 2.0]
 EXIT_Z = 0.5
 HEDGE_THRESHOLD_GRID = [15.0, 30.0]
 
-BASE_SIGNAL_CONFIG = {
-    "symbol": "SPY", "window": 30, "signal_mode": "short_rich_vol",
-    "w_spread_z": 0.45, "w_spread_pctile": 0.15, "w_skew": 0.10,
-    "w_term_slope": 0.10, "w_regime": 0.10, "w_liquidity": 0.10,
-}
+BASE_SIGNAL_CONFIG = SIGNAL_CONFIG  # one definition, in config.py
 
 FOLDS = [
     dict(train_start="2010-01-01", train_end="2013-12-31", test_start="2014-01-01", test_end="2015-12-31"),
@@ -72,7 +68,9 @@ FOLDS = [
 
 def _slice_dates(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
     mask = (df["quote_date"] >= pd.Timestamp(start)) & (df["quote_date"] <= pd.Timestamp(end))
-    return df[mask].reset_index(drop=True)
+    # The signal state machine ran on all history; don't let a fold start
+    # inside a position that was entered before the fold.
+    return drop_inherited_state(df[mask].reset_index(drop=True))
 
 
 def _run_backtest(full_chain, signals_slice, hedge_threshold, base_cfg):
@@ -106,7 +104,7 @@ def run_walk_forward() -> pd.DataFrame:
     signals_by_entry_z = {}
     for entry_z in ENTRY_Z_GRID:
         signal_cfg = {**BASE_SIGNAL_CONFIG, "entry_z": entry_z, "exit_z": EXIT_Z}
-        signals_by_entry_z[entry_z] = run_signal_pipeline(signal_data, config=signal_cfg)
+        signals_by_entry_z[entry_z] = run_signal_pipeline(full_chain, config=signal_cfg)
 
     fold_rows = []
     for i, fold in enumerate(FOLDS, start=1):
@@ -127,6 +125,8 @@ def run_walk_forward() -> pd.DataFrame:
                 })
 
         cand_df = pd.DataFrame(candidates)
+        # Zero-trade configs have an undefined (NaN) Sharpe and never win.
+        cand_df = cand_df[cand_df["is_sharpe"].notna()]
         qualified = cand_df[cand_df["is_trades"] >= MIN_TRAIN_TRADES]
         pool = qualified if not qualified.empty else cand_df  # fallback if nothing qualifies
         if pool.empty:
@@ -173,7 +173,7 @@ def main() -> None:
         mean_oos = fold_df["oos_sharpe"].mean()
         print(f"Mean in-sample Sharpe (winning config):     {mean_is:.2f}")
         print(f"Mean out-of-sample Sharpe (same config):    {mean_oos:.2f}")
-        if mean_oos < mean_is - 1.0:
+        if mean_oos < mean_is - 0.5:
             print("-> Large IS/OOS gap: parameter selection does not transfer — the")
             print("   'best' config in optimize_params.py is likely fit to in-sample noise.")
         else:

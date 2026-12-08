@@ -11,7 +11,7 @@ uniform across the whole backtest.
 
 import pandas as pd
 
-from backtest.performace import extract_trades
+from backtest.performance import extract_trades
 
 
 def regime_breakdown(

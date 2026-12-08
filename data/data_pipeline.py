@@ -84,15 +84,73 @@ GREEK_CLIP_BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 
+def _repair_greek_legs(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Repair corrupted option legs by put-call parity.
+
+    The vendor file has rows where one leg (mostly the put) is garbage while
+    the other leg of the same strike is fine: IV ~0 or negative, vega
+    negative (down to -2,210), gamma 0 or negative, delta of the wrong sign.
+    Clipping alone kept those values (-2,210 became -50, about 100x a real ATM
+    vega) and the attribution multiplied them by real IV moves, producing
+    six-figure phantom vega PnL. For European options on the same strike and
+    expiry, parity gives gamma_put = gamma_call, vega_put = vega_call and
+    delta_put = delta_call - 1 (theta differs only by a small carry term), so
+    a bad leg is rebuilt from the good one. If both legs are bad, their
+    Greeks are set to NaN (treated as missing downstream).
+    """
+    need = ["c_delta", "p_delta", "c_gamma", "p_gamma", "c_vega", "p_vega", "c_theta", "p_theta"]
+    if not all(c in df.columns for c in need):
+        return df
+
+    def _num(c):
+        return pd.to_numeric(df[c], errors="coerce") if c in df.columns else pd.Series(np.nan, index=df.index)
+
+    near_atm = pd.Series(False, index=df.index)
+    if "strike" in df.columns and "underlying_last" in df.columns:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            near_atm = np.abs(np.log(_num("strike") / _num("underlying_last"))) < 0.05
+
+    c_iv, p_iv = _num("c_iv"), _num("p_iv")
+    put_bad = ((_num("p_vega") < 0) | (_num("p_gamma") < 0) | (_num("p_delta") > 0)
+               | (p_iv <= 0.01) | (near_atm & (_num("p_gamma") == 0)))
+    call_bad = ((_num("c_vega") < 0) | (_num("c_gamma") < 0) | (_num("c_delta") < 0)
+                | (c_iv <= 0.01) | (near_atm & (_num("c_gamma") == 0)))
+
+    fix_put = put_bad & ~call_bad
+    fix_call = call_bad & ~put_bad
+    both = put_bad & call_bad
+    if fix_put.any():
+        df.loc[fix_put, "p_delta"] = df.loc[fix_put, "c_delta"] - 1.0
+        for g in ("gamma", "vega", "theta"):
+            df.loc[fix_put, f"p_{g}"] = df.loc[fix_put, f"c_{g}"]
+    if fix_call.any():
+        df.loc[fix_call, "c_delta"] = df.loc[fix_call, "p_delta"] + 1.0
+        for g in ("gamma", "vega", "theta"):
+            df.loc[fix_call, f"c_{g}"] = df.loc[fix_call, f"p_{g}"]
+    if both.any():
+        df.loc[both, need] = np.nan
+    for leg, iv in (("c_iv", c_iv), ("p_iv", p_iv)):
+        if leg in df.columns:
+            df.loc[iv <= 0.01, leg] = np.nan
+    n = int(fix_put.sum() + fix_call.sum() + both.sum())
+    if n:
+        logger.info(f"_repair_greek_legs: rebuilt {int(fix_put.sum()):,} put legs and "
+                    f"{int(fix_call.sum()):,} call legs by parity; {int(both.sum()):,} rows had both legs bad.")
+    return df
+
+
 def _clip_greek_outliers(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Clip sentinel/corrupted Greek values to GREEK_CLIP_BOUNDS in place.
+    Repair corrupted legs (see _repair_greek_legs), then clip any remaining
+    sentinel values to GREEK_CLIP_BOUNDS in place.
 
     Run this once, right after raw ingestion, so every downstream dataset
     (full_chain and signal_data) sees clean Greeks. Without this, a single
     corrupted row (vega in the thousands, gamma in the millions) produces a
     multi-thousand-dollar phantom swing in the per-bar PnL attribution.
     """
+    df = _repair_greek_legs(df)
     for col, (lo, hi) in GREEK_CLIP_BOUNDS.items():
         if col not in df.columns:
             continue

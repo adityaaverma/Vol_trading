@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from execution.transactions_costs import CostConfig, TransactionalCostModel
+from execution.transaction_costs import CostConfig, TransactionalCostModel
 
 
 @pytest.fixture

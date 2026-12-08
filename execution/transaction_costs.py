@@ -9,7 +9,7 @@ logger=logging.getLogger(__name__)
 class CostConfig:
     #Options
     option_commission_per_contract:float=0.06
-    option_slippage_pct:float=1.00
+    option_slippage_pct:float=0.0001   # fraction of straddle premium (1bp); was 1.00 and silently unused
     fallback_spread:float=0.05
     option_min_ticket:float=1.0
 
@@ -34,8 +34,10 @@ class TransactionalCostModel:
     #Options
     def option_open_cost(self,row:pd.Series,quantity:float,side:int)->float:
         """
-        Total cost to open straddle positions
-        """ 
+        Total cost to open a straddle position.
+        The ledger books option fills at MID, so the half bid-ask spread is
+        charged here, exactly once per leg.
+        """
 
         config=self.config
         n=quantity
@@ -54,7 +56,7 @@ class TransactionalCostModel:
         p_mid=self._calculate_mid(row,"p")
         straddle=c_mid+p_mid
         #Slippage model as percentage of premium
-        slippage=straddle * config.equity_slippage_pct * n * config.multiplier
+        slippage=straddle * config.option_slippage_pct * n * config.multiplier
 
         return slippage+commission+spread_cost
     
@@ -79,7 +81,7 @@ class TransactionalCostModel:
         p_mid=self._calculate_mid(row,"p")
         straddle_mid=c_mid+p_mid
 
-        slippage=straddle_mid * config.equity_slippage_pct * n * config.multiplier
+        slippage=straddle_mid * config.option_slippage_pct * n * config.multiplier
 
         #Regulatory fees on closing long position
         sec_fee=0.0

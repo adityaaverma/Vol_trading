@@ -1,52 +1,53 @@
-# Vol_tarding
+# Vol_trading: SPY volatility backtest
 
-An event-driven backtesting research framework for a SPY volatility mean-reversion
-strategy: trades ATM straddles based on IV-vs-realized-vol dislocations, delta-hedges
-the resulting exposure, and attributes PnL back to Greeks (delta/gamma/vega/theta) to
-sanity-check that the risk model actually explains the P&L.
+A backtest of one idea: options on SPY are sometimes priced for more movement than SPY actually delivers, and sometimes for less. If you can tell which, you can sell or buy that movement.
 
-This is a research/backtest engine, not a live trading system — there's no broker
-integration in the main pipeline.
+This repo tests that idea on historical SPY option data from 2010 to 2023. It trades at-the-money straddles, hedges away the direction risk, and then checks where every dollar of profit or loss came from.
 
-## Strategy
+It is a research project, not a live trading system. Nothing here connects to a broker.
 
-The core thesis is volatility mean-reversion: when implied vol is rich relative to
-realized vol, sell straddles (harvest theta, hedge away the resulting delta with the
-underlying); when IV is cheap relative to RV, buy straddles instead. Position sizing
-targets a fixed dollar vega exposure, and open positions are delta-hedged daily within
-a configurable no-trade band to control hedging costs.
+## The idea in plain words
 
-## Architecture
+Two numbers drive everything.
 
-```
-data/                → ingest & clean raw SPY option chain (parquet), resolve vendor
-                        column aliases, clip corrupted Greek outliers, split into
-                        full_chain (backtest lookups) and signal_data (ATM signal
-                        features)
-       ↓
-strategy/signal.py   → IV-vs-RV spread, skew, term structure, liquidity → composite
-                        signal score
-       ↓
-strategy/rules.py    → liquidity gate, execution lag, cooldown, max-holding-days →
-                        executable entry/exit flags
-       ↓
-strategy/sizing.py   → vega-target / vol-target / Kelly position sizing
-       ↓
-strategy/position.py → straddle construction, strike selection, per-bar
-                        mark-to-market + Taylor-expansion Greek attribution
-       ↓
-execution/           → delta-hedge engine (execution/delta_hedge.py) and transaction
-                        cost model (execution/transactions_costs.py) — commissions,
-                        spread, slippage, SEC/TAF fees
-       ↓
-backtest/engine.py   → daily event loop: entry → mark-to-market → hedge → exit,
-                        with stop-loss / profit-take risk guards
-       ↓
-backtest/performance.py → Sharpe/Sortino/Calmar, drawdown, trade stats
-```
+**Implied volatility (IV)** is how much movement the option market is pricing in. You back it out of option prices.
 
-Entry point: `scripts/run_backtest.py`. All strategy parameters (rules, sizing,
-hedging, costs, backtest) are centralized in `config.py`.
+**Realised volatility (RV)** is how much SPY actually moved. You compute it from daily returns.
+
+A straddle is a call and a put at the same strike. If you sell one, you collect premium every day (theta), but you lose money whenever SPY moves a lot (gamma). If you hedge the direction away by trading SPY shares, what is left is a bet on IV versus RV.
+
+For a delta-hedged position, the profit per day is roughly:
+
+$$
+\text{PnL} \approx \frac{1}{2} \, \Gamma \, S^2 \left( \sigma_R^2 - \sigma_I^2 \right) dt
+$$
+
+- $\Gamma$ is the option's gamma and $S$ is the SPY price.
+- $\sigma_R$ is realised vol and $\sigma_I$ is implied vol.
+- For a short straddle the sign flips: you make money when SPY moves less than the market expected.
+
+The strategy sells straddles when IV looks expensive relative to RV and buys them when IV looks cheap.
+
+## How it works
+
+The code runs as a pipeline. Each step lives in its own folder.
+
+1. **Data** (`data/`). Loads the raw SPY option chain, fixes column names from different vendors, and repairs corrupted rows. Where one leg of a strike has impossible Greeks (negative vega, zero IV), it is rebuilt from the other leg by put-call parity. The result is a full chain (DTE 5 to 120) used for both the signal and pricing positions.
+2. **Signal** (`strategy/signal.py`). Each trading day is reduced to a few numbers:
+   - a 30-day constant-maturity ATM implied vol, interpolated in total variance between the expiries either side of 30 days, the way VIX builds its 30-day point;
+   - 30-day realised vol from the daily SPY close;
+   - skew: the IV of a put about 3% out of the money minus a call about 3% out of the money, in the same expiry;
+   - term slope: 60-day ATM IV minus 30-day ATM IV;
+   - a vol-regime score.
+
+   The gap between IV and RV is turned into a rolling z-score and combined with the other inputs into one score, using hand-set weights.
+3. **Rules** (`strategy/rules.py`). Turns the score into trades. It waits one day before acting (so the backtest never trades on information it would not have had), skips illiquid days, enforces a cooldown between trades, and closes anything held longer than 21 days. Optional gates can restrict trading to short vol only, or block short vol while the term structure is inverted.
+4. **Sizing** (`strategy/sizing.py`). Sizes each straddle to a fixed dollar vega, so every trade carries a similar amount of vol risk.
+5. **Hedging and costs** (`execution/`). Buys or sells SPY shares to stay close to delta-neutral. By default it only re-hedges when the drift passes 30 shares. Option fills are booked at the mid price, and the half bid-ask spread, commissions, slippage and regulatory fees are charged as costs.
+6. **Backtest** (`backtest/engine.py`). Steps through every trading day: open, mark to market, hedge, and close. The entry picks the expiry first (DTE closest to 40, inside 25 to 55), then the delta-neutral strike in that expiry. A trade closes on the exit signal, a 40% stop-loss or 50% profit target, the 21-day limit, or 7 days before expiry. The stop and target are measured on the whole trade (option + hedge − costs), not the option leg alone. Anything still open on the last day is closed and pays exit costs.
+7. **Attribution** (`strategy/position.py`). Splits each day's option PnL into delta, gamma, vega and theta using a Taylor expansion. If these pieces do not add up to the real PnL, something in the data or the code is wrong.
+
+All the default settings live in one place: `config.py`. The run also checks the ledger on every day: NAV must equal capital + option PnL + hedge PnL − costs.
 
 ## Setup
 
@@ -56,190 +57,164 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Place the raw option-chain parquet at `data/SPY_ALL_YEARS_MASTER.parquet` (or point
-`RAW_DATA_PATH` in `config.py` at your own vendor file — column names are normalized
-via the alias map in `data/data_pipeline.py`).
+Put the raw option chain at `data/SPY_ALL_YEARS_MASTER.parquet`, or point `RAW_DATA_PATH` in `config.py` at your own file. Column names are mapped automatically in `data/data_pipeline.py`.
 
-## Run
+## Running it
 
 ```bash
 python -m scripts.run_backtest
 ```
 
-First run builds and caches `data/processed/full_chain.parquet` and
-`signal_data.parquet`; subsequent runs load the cache. Output:
-- Console tear sheet (returns, Sharpe/Sortino, Greek-attribution reconciliation,
-  bootstrap confidence intervals, regime-conditional breakdown)
-- `logs/backtest_results.png` — static performance dashboard
-- `logs/tearsheet.html` — interactive tear sheet (NAV/drawdown, PnL buckets, Greek
-  attribution — open it in a browser)
+The first run builds and caches the cleaned data in `data/processed/`. Later runs load the cache.
 
-Key parameters are exposed as CLI flags instead of requiring a code edit:
+You get a summary in the terminal (returns, Sharpe, the Greek breakdown, the ledger check, bootstrap confidence intervals and a breakdown by vol regime), a chart at `logs/backtest_results.png`, and an interactive report at `logs/tearsheet.html`.
+
+The main settings can be changed from the command line:
 
 ```bash
 python -m scripts.run_backtest --entry-z 1.75 --hedge-threshold 15 --min-liquidity 0.0
-python -m scripts.run_backtest --help   # full flag list
+python -m scripts.run_backtest --start 2018-01-01 --end 2023-12-29     # one period only
+python -m scripts.run_backtest --short-only --contango-gate            # optional gates
+python -m scripts.run_backtest --hedge-mode DAILY --tag daily          # writes logs/*_daily.*
+python -m scripts.run_backtest --help
 ```
 
-### Research tools
+### Other scripts
 
-```bash
-python -m scripts.optimize_params
-```
-Grid-searches entry/exit z-score thresholds, hedge band width, position sizing,
-and the liquidity gate (108 backtests, ~2 min) and ranks by Sharpe. Full grid
-saved to `logs/param_sweep.csv`. **This is an in-sample sweep** — every config is
-scored on the same historical window it's chosen from, so treat the ranking as a
-sensitivity diagnostic, not a validated result (see Sample results below).
+| Script | What it does |
+|---|---|
+| `scripts.optimize_params` | Tries 108 parameter combinations and ranks them by Sharpe. This is in-sample, so treat it as a sensitivity check, not a result. |
+| `scripts.walk_forward` | The honest version of the above. Picks the best settings on past data only, then tests them on the next unseen period, five times. |
+| `scripts.live_signal` | Pulls today's SPY chain from Yahoo Finance and runs it through the same signal code. A wiring demo, not a tradeable signal. |
+| `scripts.live_surface` | Draws a live 3D implied-vol surface from Yahoo Finance data and refreshes it on a timer. |
 
-```bash
-python -m scripts.walk_forward
-```
-Expanding-window out-of-sample validation: 5 folds, each picks the best config
-using only its training window, then scores that fixed config on the following
-unseen window. Directly tests whether `optimize_params.py`'s in-sample picks
-transfer. Results saved to `logs/walk_forward_results.csv`.
+Unit tests are in `tests/` (50 tests) and run with `pytest`.
 
-```bash
-python -m scripts.live_signal
-```
-Fetches today's real SPY option chain via yfinance and runs it through the same
-signal pipeline as the backtest, spliced onto the cached historical data for
-rolling-window context — demonstrates the live-data wiring end-to-end (see the
-script's own docstring for why the resulting number isn't a temporally valid
-signal given the gap between the cached dataset and "today").
+## Results
 
-```bash
-python -m scripts.live_surface
-python -m scripts.live_surface --symbol SPY --refresh 45 --grid 60
-```
-Live, smoothed 3D implied-vol surface — pulls the live chain from Yahoo Finance,
-fits a per-expiry spline smile and interpolates across expiries
-(`vol/interpolation.py::build_iv_grid`), and redraws the same matplotlib window
-in place on a timer (`matplotlib.animation.FuncAnimation` — no new windows pop
-up per refresh). Close the window or Ctrl+C to stop.
-
-## Sample results
-
-From a full-history run after the fixes below (SPY, 2018–2023 chain):
+Full run on SPY options, 2010 to 2023, default settings (band hedging):
 
 | Metric | Value |
 |---|---|
-| Total Return | -0.93% |
-| Sharpe Ratio | -11.56 |
-| Max Drawdown | -2.14% |
-| Total Option PnL | $36,909 |
-| Total Hedge PnL | -$30,317 |
-| Num Trades | 29 |
-| Win Rate | 55.2% |
-| Greek-attribution residual | 3.1% |
+| Trades | 20 |
+| Win rate | 60.0% |
+| Total return | -0.12% (-$1,215 on $1M) |
+| Sharpe ratio | -0.02 (90% CI -0.33 to 0.32) |
+| Max drawdown | -1.44% |
+| Option PnL | +$34,202 |
+| Hedge PnL | -$27,803 |
+| Costs | $7,614 |
+| Greek attribution error | 8.2% |
 
-The strategy's raw returns are not the point of this repo — it's a research
-prototype, not a tuned production strategy. The metric worth noting is the
-**Greek-attribution residual**: how well `delta_pnl + gamma_pnl + vega_pnl + theta_pnl`
-(the Taylor-expansion PnL explanation) reconciles with the actual option PnL. Before
-the fixes below this residual was ~190% — meaning the risk attribution was
-unreliable — it now reconciles to ~3%, which is in line with the expected error of a
-second-order Taylor approximation.
+**The short version: after costs the strategy breaks even, and there is no edge you can tell apart from noise.**
 
-### Why the returns are negative
+![Band-hedge backtest results](logs/backtest_results_band.png)
 
-Running `scripts/optimize_params.py` (108 configs across signal sensitivity, hedge
-band, sizing, and liquidity gate) surfaces a clear, honest pattern rather than a bug:
+### Where the money came from
 
-- The **default config has the best gross edge in the entire grid**
-  (Option PnL + Hedge PnL = +$6,592) — the signal isn't random. But $9,262 of
-  transaction costs (commissions, spreads, hedge slippage) exceed that edge, so
-  the net return is slightly negative.
-- Raising the entry threshold (fewer, higher-conviction trades) cuts costs
-  dramatically and even flips a few configs net-positive (e.g. `entry_z=1.75` →
-  +0.45% return on $1,204 of costs) — but drops to only 4 trades over 6 years of
-  history, too few for the Sharpe ratio to mean anything statistically.
-- No config in the swept grid, in either signal direction (`short_rich_vol` /
-  `long_rich_vol`), produced both a trustworthy trade count (≥10) **and** a
-  positive Sharpe on this dataset.
+| Source | PnL |
+|---|---|
+| Theta (premium collected) | +$14,800 |
+| Gamma (losses from SPY moving) | -$14,322 |
+| Vega (IV changes) | +$2,880 |
+| Delta | +$28,049 |
+| Greeks total | +$31,407 |
+| Actual option PnL | +$34,202 |
 
-In short: there's a real but thin edge that current transaction costs mostly
-consume, and the sample (one SPY chain, ~6 years, a straddle-only signal) is too
-small to distinguish a genuinely tunable edge from noise. Widening the edge
-(better entry timing, cheaper execution, or a richer feature set) or extending the
-dataset are the natural next steps — not something a parameter tweak alone fixes.
+Theta and gamma almost cancel. That means realised vol ended up close to what the market had priced in. The delta PnL is offset by the hedge, which is the hedge doing its job. What is left (about $3k of vega plus a few thousand from the hedge not being perfect) is roughly what the trading costs take.
 
-### Confirming it: walk-forward validation and bootstrap CIs
+The four Greeks explain the option PnL to within 8.2%. The rest comes from cross-effects the model leaves out (vanna and charm) and from days where a missing IV is carried forward.
 
-Two follow-up checks, both run on the full 2010–2023 chain (not the 6-year slice
-above):
+### Hedged vs unhedged
 
-- **`scripts/walk_forward.py`** (5 expanding-window folds, in-sample config
-  selection → out-of-sample test): every fold's winning in-sample config performed
-  *worse* out-of-sample (mean OOS Sharpe -7.89 vs. mean IS Sharpe -6.44). That's
-  the textbook overfitting signature — `optimize_params.py`'s in-sample "best"
-  config is fit to noise, not a transferable edge.
-- **`backtest.bootstrap`** (5,000-resample bootstrap on the default-config run):
-  the *trade-level* PnL confidence interval is wide and straddles zero
-  (point estimate -$2,638, 90% CI [-$28,887, +$22,507] — 45.5% of resamples were
-  net profitable), so the negative total PnL isn't statistically distinguishable
-  from noise at the trade level. The *daily-return* Sharpe CI, by contrast, is
-  robustly negative ([-14.51, -9.70], 0% of resamples positive) — the smooth
-  day-to-day cost/hedge drag is a more reliable signal than the lumpy per-trade
-  PnL. Together: don't trust either the OOS-losing config or the point-estimate
-  Sharpe alone — the honest read is "no demonstrated edge," not "definitely a
-  loser," on this sample size.
+| Hedge mode | Return | Sharpe | Win rate |
+|---|---|---|---|
+| Band (default) | -0.12% | -0.02 | 60.0% |
+| Daily | -0.15% | -0.02 | 60.0% |
+| None | +2.17% | 0.21 | 75.0% |
 
-## What was fixed
+The unhedged version looks best, but that is misleading. Without a hedge the position is a bet on SPY's direction, and the profit came from how SPY happened to move over this period. It says nothing about whether the vol signal works.
 
-The vendor option chain contained a handful of correctness issues that silently
-corrupted the PnL attribution:
+### A note on the Sharpe ratio
 
-- **Corrupted Greek data** — ~2% of vendor `vega` rows and a few `gamma` rows
-  contained sentinel/garbage values (e.g. a put vega of -2,210, a gamma of
-  -1,526,895 — impossible for a SPY option). Now clipped to sane bounds at
-  ingestion (`data/data_pipeline.py`).
-- **Phantom vega spike at entry** — when neither leg had a valid IV at entry, the
-  position seeded `entry_iv = 0.0` instead of `NaN`. The first bar real IV appeared,
-  the engine attributed a full-magnitude vega swing (`new_iv - 0.0`) with no matching
-  price move (`strategy/position.py`).
-- **Double-counted entry-day theta** — the first mark-to-market call after entry
-  floored `days_elapsed` to 1 instead of 0, decaying a full day of theta on the entry
-  bar itself (`strategy/position.py`).
-- **Stale Greeks on synthetic fallback bars** — on the rare data-gap exit path, the
-  fallback row zeroed that bar's Greeks but attribution still multiplied the *prior*
-  bar's real Greeks against the real spot move, fabricating delta/gamma PnL with no
-  matching price change (`backtest/engine.py`).
+Sharpe is computed on daily NAV returns with no risk-free rate subtracted. The $1M of capital is collateral; in a real account it would sit in T-bills and earn the risk-free rate, so the NAV returns here are already returns in excess of cash. An earlier version subtracted 5% a year without ever crediting interest, which produced a Sharpe of -11.6 whatever the strategy did. Sharpe does not change with position size, so it cannot be improved by trading bigger.
 
-## Known limitations
+### Trying to improve it (and why it was not adopted)
 
-- Research/backtest only — no broker integration in the main pipeline.
-- Greek-based PnL attribution is a first/second-order Taylor approximation
-  (`delta·dS + ½·gamma·dS² + theta·dt + vega·dσ`); it will never perfectly reconcile
-  with actual mark-to-market PnL (cross terms like vanna/charm aren't modeled).
-- Vendor Greek data required outlier clipping (see above) — treat the underlying
-  chain data as noisy, not ground truth.
-- `scripts/build_iv_surface.py` and `scripts/live_surface.py` are standalone
-  IV-surface utilities (live Yahoo Finance data), not part of the main backtest
-  pipeline.
-- The strategy's edge is thin and mostly consumed by transaction costs on this
-  dataset (see "Why the returns are negative" above) — this is a strategy-research
-  finding, not a data/code defect.
+To avoid fitting to noise, 2010 to 2017 was used to choose changes and 2018 to 2023 was kept untouched as a holdout and looked at once.
+
+On 2010 to 2017 the best variant with at least 30 trades was: short vol only, no short vol while the term structure is inverted, and a lower entry threshold (0.75). It raised the in-sample Sharpe from 0.20 to 0.27.
+
+| Period | Default Sharpe | Tuned Sharpe |
+|---|---|---|
+| 2010-2017 (used to choose) | 0.20 (11 trades) | 0.27 (52 trades) |
+| 2018-2023 (holdout) | -0.17 (9 trades) | -0.44 (40 trades) |
+
+The tuned version did worse on the holdout, and even before costs it lost money there. So it was not adopted. The two gates remain available as `--short-only` and `--contango-gate`.
+
+### Vol regime
+
+| Regime at entry | Trades | Win rate | PnL |
+|---|---|---|---|
+| Realised vol rising vs its recent past | 7 | 57.1% | +$921 |
+| Middle | 6 | 50.0% | -$2,214 |
+| Realised vol falling vs its recent past | 7 | 71.4% | +$78 |
+
+With 6 or 7 trades per bucket, these differences are not meaningful.
+
+### Does it hold up?
+
+- **Walk-forward test.** In each of five folds the best settings are picked on past data only and tested on the next two years. The mean in-sample Sharpe was 0.21 and the mean out-of-sample Sharpe was -0.09, on 0 to 5 trades per test period.
+- **Bootstrap (5,000 resamples).** The 90% confidence interval for total PnL is -$19,205 to +$15,245, and 47.9% of resamples made money. The Sharpe interval (block bootstrap, 10-day blocks) is -0.33 to 0.32.
+
+So the fair conclusion is "no proven edge on this sample", not "this strategy loses money". The signal trades rarely (20 trades in 14 years), so more underlyings or a longer sample would be the next thing to try.
+
+## Bugs found and fixed
+
+The Greek attribution and a ledger check are what exposed these.
+
+**Data**
+- **Corrupted option legs.** About 260,000 rows had one leg with impossible values (negative vega down to -2,210, zero or negative IV, zero gamma at the money). Clipping kept them (-2,210 became -50, about 100 times a real vega), which produced six-figure fake vega PnL. Bad legs are now rebuilt from the other leg by put-call parity.
+- **Fake vega spike at entry.** If no valid IV existed on the entry day, the position started with an IV of 0. Entry IV now starts as missing instead.
+
+**Accounting**
+- **Spread charged twice.** Options were filled at the bid or ask and the half-spread was also charged as a cost, which hid about $6.6k of loss outside every PnL bucket. Fills are now at mid with the spread charged once, and NAV reconciles to within a cent on every day.
+- **Stale exit prices.** A position held into its last week could leave the data (DTE below 5) and be closed at an old quote. One trade booked about $3.1k of profit that did not exist. Positions now close 7 days before expiry, and an expired contract settles at intrinsic value.
+- **Wrong contract at entry.** The strike was chosen across all expiries before the expiry was chosen, so 12 of 29 trades were off the money and some fell back to 7-day weeklies. The expiry is now chosen first.
+- **Stop-loss on the wrong number.** Stops and targets looked only at the option leg, which moves with SPY's direction even when the book is hedged. They now use the trade's full PnL.
+- **Other ledger fixes.** Trade PnL now includes entry costs. A hedge that flips from long to short shares realises the old position. Theta is no longer counted twice on the entry day. Days with a missing quote no longer produce Greek PnL from stale Greeks. Positions still open at the end are closed.
+
+**Signal**
+- **Dead term-structure input.** The term slope was NaN on every day (a rolling z-score turned one missing value into a 30-day gap), so it never affected the score.
+- **Skew with the wrong sign.** It compared in-the-money options from different expiries and was negative on about 80% of days. It now uses out-of-the-money options from one expiry.
+- **Missing trading days.** About 25 days with no option in the 25 to 55 DTE band had no signal row. On those days positions were not marked or hedged, and multi-day moves were treated as one-day returns in realised vol. The signal now covers every trading day.
+- **Liquidity pushing direction.** The liquidity score added to the short-vol side of the score. It is now only a gate.
+
+**Metrics and validation**
+- **Sharpe** (see above), **Sortino** (now uses downside deviation over all days), and zero-trade runs (Sharpe is now undefined instead of 0, so they no longer win the parameter search).
+- **Walk-forward** picked the setting that lost the most, because of the Sharpe problem, and could start a test period inside a trade entered before it. Both are fixed.
+- **Rules** could switch from long to short in one step without the engine noticing, so the engine kept the old side. An opposite signal is now an exit.
+
+## Limitations
+
+- Backtest only. No live trading.
+- The Greek breakdown is a second-order approximation, so it will never match exactly.
+- The vendor data is noisy and needed repairs. Treat it with care.
+- The signal weights are set by hand, not fitted.
+- One underlying, 14 years, 20 trades. Too small a sample to prove or disprove an edge.
 
 ## Repo layout
 
 ```
-backtest/       event-driven engine, portfolio ledger, performance metrics,
-                 bootstrap confidence intervals (bootstrap.py), regime
-                 breakdown (regime.py)
-bs/             Black-Scholes pricing, Greeks, implied-vol solver
-config.py       single source of truth for strategy configuration
-data/           ingestion, column normalization, Greek sanity clipping, caching
-execution/      delta-hedge engine, transaction cost model
-strategy/       signal generation, trade rules, position sizing, straddle positions
-visualization/  static (matplotlib) and interactive (Plotly) reporting
-tests/          pytest unit tests
-scripts/        entry points and research tools:
-                   run_backtest.py    — main entry point (CLI flags, see Run)
-                   optimize_params.py — in-sample parameter grid search
-                   walk_forward.py    — out-of-sample walk-forward validation
-                   live_signal.py     — live yfinance data → signal pipeline demo
-                   build_iv_surface.py / live_surface.py — standalone IV-surface
-                     utilities, not part of the main backtest pipeline
+backtest/        backtest engine, portfolio ledger, performance metrics,
+                 bootstrap confidence intervals, vol-regime breakdown
+bs/              Black-Scholes pricing, Greeks, implied-vol solver
+                 (Newton's method, with bisection as a fallback)
+config.py        all default settings in one place
+data/            loading, column mapping, cleaning, caching
+execution/       delta hedging and transaction costs
+strategy/        signal, trading rules, sizing, straddle positions
+visualization/   static and interactive charts
+scripts/         entry point and research scripts
+tests/           unit tests
 ```
